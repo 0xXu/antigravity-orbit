@@ -43,7 +43,7 @@ import {
   probeTargetLiveTelemetry,
 } from './telemetry/collector.js';
 
-const APP_VERSION = '0.1.5';
+const APP_VERSION = '0.1.6';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -86,6 +86,14 @@ export class AntigravityOrbitDaemon {
   private cdpPort: number | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private telemetryTimer: NodeJS.Timeout | null = null;
+  private scanningInFlight = false;
+  private telemetryInFlight = false;
+  private lastPushedWallpaperSig = '';
+  private lastBroadcastStatusSig = '';
+  private readonly lastTrajectorySyncByTarget = new Map<
+    string,
+    { cid: string | null; activity: string; syncedAt: number }
+  >();
 
   constructor(channelsDir = DEFAULT_CHANNELS_DIR) {
     this.configStore = new ConfigStore(this.paths.configFile);
@@ -192,31 +200,72 @@ export class AntigravityOrbitDaemon {
   }
 
   private async pollLiveTelemetry(): Promise<void> {
+    if (this.telemetryInFlight) return;
     const targets = this.orchestrator.getAttachedTargets();
     if (targets.length === 0) return;
 
-    const freshQuotas: AccountQuotaSummary[] = [];
-    for (const target of targets) {
-      const probe = await probeTargetLiveTelemetry(target.client);
-      if (!probe) continue;
-      if (probe.email) this.liveUserEmail = probe.email;
-      if (probe.name) this.liveUserName = probe.name;
-
-      const { accountQuota, hud } = buildQuotaAndHudFromProbe(probe, {
-        environment: target.isRemoteSsh ? 'ssh' : 'local',
-        sshHost: target.sshHost,
-        ledger: this.ledger,
-      });
-
-      if (accountQuota) {
-        freshQuotas.push(accountQuota);
+    this.telemetryInFlight = true;
+    try {
+      const freshQuotas: AccountQuotaSummary[] = [];
+      const activeIds = new Set(targets.map((t) => t.id));
+      for (const knownId of Array.from(this.lastTrajectorySyncByTarget.keys())) {
+        if (!activeIds.has(knownId)) this.lastTrajectorySyncByTarget.delete(knownId);
       }
-      this.latestHud = hud;
-      await this.orchestrator.pushHudSnapshot(hud);
-    }
 
-    if (freshQuotas.length > 0) {
-      this.quotaSnapshots = freshQuotas;
+      const now = Date.now();
+      for (const target of targets) {
+        const prevSync = this.lastTrajectorySyncByTarget.get(target.id);
+        const needTrajInitially =
+          !prevSync || prevSync.activity !== 'idle' || now - prevSync.syncedAt >= 30_000;
+
+        let probe = await probeTargetLiveTelemetry(target.client, {
+          includeTrajectory: needTrajInitially,
+        });
+        if (
+          probe &&
+          !needTrajInitially &&
+          (probe.activeCid !== prevSync?.cid || probe.activity !== 'idle')
+        ) {
+          probe =
+            (await probeTargetLiveTelemetry(target.client, { includeTrajectory: true })) ?? probe;
+        }
+        if (!probe) continue;
+
+        if (!probe.trajectorySkipped) {
+          this.lastTrajectorySyncByTarget.set(target.id, {
+            cid: probe.activeCid,
+            activity: probe.activity,
+            syncedAt: now,
+          });
+        } else if (prevSync) {
+          this.lastTrajectorySyncByTarget.set(target.id, {
+            ...prevSync,
+            activity: probe.activity,
+          });
+        }
+
+        if (probe.email) this.liveUserEmail = probe.email;
+        if (probe.name) this.liveUserName = probe.name;
+
+        const { accountQuota, hud } = buildQuotaAndHudFromProbe(probe, {
+          environment: target.isRemoteSsh ? 'ssh' : 'local',
+          sshHost: target.sshHost,
+          ledger: this.ledger,
+          previousHud: this.latestHud,
+        });
+
+        if (accountQuota) {
+          freshQuotas.push(accountQuota);
+        }
+        this.latestHud = hud;
+        await this.orchestrator.pushHudSnapshot(hud);
+      }
+
+      if (freshQuotas.length > 0) {
+        this.quotaSnapshots = freshQuotas;
+      }
+    } finally {
+      this.telemetryInFlight = false;
     }
   }
 
@@ -331,56 +380,88 @@ export class AntigravityOrbitDaemon {
     }
   }
 
-  private async scanAndAttach(): Promise<void> {
-    const endpoint = discoverCdpEndpoint();
-    if (!endpoint) {
-      this.cdpPort = null;
-      const hostStatus = await detectAntigravityHostStatus(null);
-      this.bareHostDetected = hostStatus.bareHostDetected;
-      await this.maybeAutoAttachBareHost();
-      return;
-    }
-    this.cdpPort = endpoint.port;
-    this.bareHostDetected = false;
-    this.bareHostFirstSeenAt = null;
+  private broadcastStatusIfChanged(): void {
+    const status = this.getStatus();
+    const sig = JSON.stringify({
+      cdpConnected: status.cdpConnected,
+      cdpPort: status.cdpPort,
+      bareHostDetected: status.bareHostDetected,
+      targets: status.targets.map((t) => [t.id, t.url, t.activeChannels.join(',')]),
+      activeChannels: status.activeChannels,
+    });
+    if (sig === this.lastBroadcastStatusSig) return;
+    this.lastBroadcastStatusSig = sig;
+    this.ipc.broadcast({ type: 'event', event: 'status.changed', payload: status });
+  }
 
+  private async scanAndAttach(): Promise<void> {
+    if (this.scanningInFlight) return;
+    this.scanningInFlight = true;
     try {
-      const pages = await listCdpPageTargets(endpoint.port);
-      const existingIds = new Set(this.orchestrator.getTargetSummaries().map((t) => t.id));
-      let attachedNew = false;
-      for (const page of pages) {
-        if (existingIds.has(page.id) || !page.webSocketDebuggerUrl) continue;
-        const client = new CdpClient(page.webSocketDebuggerUrl);
-        await client.connect();
-        const sshCtx = await probeSshRemoteContext(client).catch(() => ({
-          isRemoteSsh: false,
-          host: null,
-          origin: null,
-        }));
-        await this.orchestrator.attachTarget(
-          {
-            id: page.id,
-            title: page.title,
-            url: page.url,
-            isRemoteSsh: sshCtx.isRemoteSsh,
-            sshHost: sshCtx.host ?? undefined,
-          },
-          client,
-          this.configStore.get(),
-        );
-        attachedNew = true;
+      const endpoint = discoverCdpEndpoint();
+      if (!endpoint) {
+        this.cdpPort = null;
+        this.lastTrajectorySyncByTarget.clear();
+        const hostStatus = await detectAntigravityHostStatus(null);
+        this.bareHostDetected = hostStatus.bareHostDetected;
+        await this.maybeAutoAttachBareHost();
+        this.broadcastStatusIfChanged();
+        return;
       }
-      const activeWp = this.wallpaperGateway.getActiveUrl();
-      if (activeWp) {
-        await this.orchestrator.pushWallpaperSource(activeWp.url, activeWp.mime);
+      this.cdpPort = endpoint.port;
+      this.bareHostDetected = false;
+      this.bareHostFirstSeenAt = null;
+
+      try {
+        const pages = await listCdpPageTargets(endpoint.port);
+        const existingIds = new Set(this.orchestrator.getTargetSummaries().map((t) => t.id));
+        let attachedNew = false;
+        for (const page of pages) {
+          if (existingIds.has(page.id) || !page.webSocketDebuggerUrl) continue;
+          const client = new CdpClient(page.webSocketDebuggerUrl);
+          try {
+            await client.connect();
+            const sshCtx = await probeSshRemoteContext(client).catch(() => ({
+              isRemoteSsh: false,
+              host: null,
+              origin: null,
+            }));
+            await this.orchestrator.attachTarget(
+              {
+                id: page.id,
+                title: page.title,
+                url: page.url,
+                isRemoteSsh: sshCtx.isRemoteSsh,
+                sshHost: sshCtx.host ?? undefined,
+              },
+              client,
+              this.configStore.get(),
+            );
+            attachedNew = true;
+          } catch (err) {
+            client.close();
+            throw err;
+          }
+        }
+        const activeWp = this.wallpaperGateway.getActiveUrl();
+        const wpSig = activeWp ? `${activeWp.url}|${activeWp.mime}` : '';
+        if (activeWp && (attachedNew || wpSig !== this.lastPushedWallpaperSig)) {
+          this.lastPushedWallpaperSig = wpSig;
+          await this.orchestrator.pushWallpaperSource(activeWp.url, activeWp.mime);
+        } else if (!activeWp) {
+          this.lastPushedWallpaperSig = '';
+        }
+        if (attachedNew || (pages.length > 0 && this.quotaSnapshots.length === 0)) {
+          await this.pollLiveTelemetry();
+        }
+        this.broadcastStatusIfChanged();
+      } catch {
+        const hostStatus = await detectAntigravityHostStatus(null);
+        this.bareHostDetected = hostStatus.bareHostDetected;
+        this.broadcastStatusIfChanged();
       }
-      if (attachedNew || this.quotaSnapshots.length === 0) {
-        await this.pollLiveTelemetry();
-      }
-      this.ipc.broadcast({ type: 'event', event: 'status.changed', payload: this.getStatus() });
-    } catch {
-      const hostStatus = await detectAntigravityHostStatus(null);
-      this.bareHostDetected = hostStatus.bareHostDetected;
+    } finally {
+      this.scanningInFlight = false;
     }
   }
 

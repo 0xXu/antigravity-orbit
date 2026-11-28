@@ -249,7 +249,7 @@
   let lastFormalConvEl = null;
   let lastFormalCascadeId = '';
   let lastStoreSnapKey = '';
-  const DIRTY_KEYS = 'f|t|r|s|a|c|b|o|l|tk|cf|g|m'.split('|');
+  const DIRTY_KEYS = 'f|t|r|s|a|c|b|o|l|tk|cf|g|m|mp'.split('|');
   const dirtyFlags = {};
   const setAllDirty = (v) => { for (const k of DIRTY_KEYS) dirtyFlags[k] = v; };
   setAllDirty(true);
@@ -1453,7 +1453,7 @@
     if (measured && 'caretList' in measured) {
       smoothCaretCtl.applyMutations(measured.caretList, false);
     } else {
-      smoothCaretCtl.sync(false, false);
+      smoothCaretCtl.sync(false, false, false);
     }
   }
 
@@ -2063,25 +2063,26 @@
         if (isAdded) touchedButtons = true;
       }
 
-      const isModelOrPulse =
-        tid === 'model-selector-panel' ||
+      const isPulseNode =
         el.id === 'ag-pulse-status-bar' ||
         el.id === 'ag-orbit-pulse-bar' ||
         ha(el, 'data-ag-orbit-pulse-bar') ||
         ga(el, 'data-ag-orbit-fallback') === '1' ||
         ga(el, 'data-ag-pulse-bar') === 'true' ||
         el.id === 'context-card' ||
-        ancMdl ||
-        q(MODEL_PANEL_SEL + ', #context-card');
+        q('#context-card');
+      const isModelPanelNode =
+        !isPulseNode &&
+        (tid === 'model-selector-panel' || ancMdl || q(MODEL_PANEL_SEL));
 
       const isDialogRoot = role === 'dialog' || q('[role="dialog"]');
 
-      if (isModelOrPulse) {
-        dirtyFlags.c = true;
-        if (!ancMdl) {
-          dirtyFlags.o = true;
-          if (isAdded) touchedButtons = true;
-        }
+      if (isPulseNode) {
+        dirtyFlags.c = dirtyFlags.o = true;
+        if (isAdded) touchedButtons = true;
+      } else if (isModelPanelNode) {
+        if (ancMdl) dirtyFlags.mp = true;
+        else dirtyFlags.o = true;
       } else if (isDialogRoot || ancDlg) {
         chkDlg(isDialogRoot);
       } else if (tid === 'overview-panel' || cls.includes('agy-overlay') || q('[data-testid="overview-panel"]') || (q('.agy-overlay') && !q(HC_S))) {
@@ -2317,8 +2318,9 @@
       }
       if (flags.f || flags.c || modelOverlayChanged) {
         syncComposers(measured, deferHeavyConvWork);
-      } else if (!deferHeavyConvWork && flags.tk) {
-        streamChoreoCtl.syncThinkingSparks(latestPrimaryModelInfo, latestPaneModelMap);
+      } else {
+        if (!deferHeavyConvWork && flags.tk) streamChoreoCtl.syncThinkingSparks(latestPrimaryModelInfo, latestPaneModelMap);
+        if (flags.mp) modelGlyphCtl.syncModelSelectorPanel(latestPrimaryModelInfo);
       }
       if (flags.f || flags.r || flags.c) {
         streamChoreoCtl.syncHeroRouteChoreography(measured);
@@ -2434,7 +2436,7 @@
 
   function scheduleSync() {
     if (destroyed) return;
-    const highPri = !!(dirtyFlags.f || dirtyFlags.r || dirtyFlags.t || dirtyFlags.s || dirtyFlags.c || dirtyFlags.o || dirtyFlags.g);
+    const highPri = !!(dirtyFlags.f || dirtyFlags.r || dirtyFlags.t || dirtyFlags.s || dirtyFlags.c || dirtyFlags.o || dirtyFlags.g || dirtyFlags.mp);
     if (syncQueued) {
       if (highPri && !syncIsRaf && !D.hidden && syncTimer) { CT(syncTimer); syncTimer = null; syncQueued = false; }
       else return;
@@ -2729,8 +2731,10 @@
 
   const onDocTransitionEnd = (ev) => {
     try {
-      if (ev?.target?.id === 'ag-orbit-periodic-picker-root' && ev.propertyName === 'height') orbitRimCtl.markDirty();
-      if (cfg.smoothCaret !== false && cl(ev?.target, S_IB)) smoothCaretCtl.queue(false, true, false);
+      const pn = ev?.propertyName || '';
+      if (pn && /color|opacity|shadow|fill|stroke|filter|outline/i.test(pn)) return;
+      if (ev?.target?.id === 'ag-orbit-periodic-picker-root' && pn === 'height') orbitRimCtl.markDirty();
+      if (cfg.smoothCaret !== false && cl(ev?.target, S_IB)) smoothCaretCtl.queue(false, false, false);
     } catch {}
   };
 

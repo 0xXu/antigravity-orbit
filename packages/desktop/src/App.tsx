@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import orbitLogoUrl from './assets/logo.png';
 import {
   DEFAULT_CONFIG,
@@ -245,9 +245,11 @@ export function App() {
   const [envFilter, setEnvFilter] = useState<EnvironmentKind | 'all'>('all');
   const [daemonError, setDaemonError] = useState<string | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateMessage, setUpdateMessage] = useState<string | null>(null);
+  const startupUpdateCheckedRef = useRef(false);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [autoStartStatus, setAutoStartStatus] = useState<AutoStartStatus | null>(null);
   const [switchingEmail, setSwitchingEmail] = useState<string | null>(null);
@@ -299,6 +301,37 @@ export function App() {
     }
   }, [envFilter]);
 
+  const runUpdateCheck = useCallback(
+    async (opts?: { silent?: boolean; openModalOnUpdate?: boolean }) => {
+      setCheckingUpdate(true);
+      if (!opts?.silent) setUpdateMessage(null);
+      try {
+        await ensureCoreDaemon();
+        const res = await callDaemon<UpdateCheckResult>('update.check');
+        if (res) {
+          setUpdateInfo(res);
+          if (res.hasUpdate && opts?.openModalOnUpdate !== false) {
+            setUpdateModalOpen(true);
+          }
+          if (!opts?.silent) {
+            setUpdateMessage(
+              res.hasUpdate
+                ? `发现新版本 v${res.latestVersion}（当前 v${res.currentVersion}）`
+                : `当前已是最新版本 v${res.currentVersion}`,
+            );
+          }
+        }
+      } catch (err) {
+        if (!opts?.silent) {
+          setUpdateMessage(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     let cancelled = false;
     const boot = async () => {
@@ -308,21 +341,35 @@ export function App() {
         if (!cancelled) setDaemonError(err instanceof Error ? err.message : String(err));
         return;
       }
+      let connectedNow = false;
       for (let attempt = 0; attempt < 8 && !cancelled; attempt += 1) {
         const connected = await refresh();
-        if (connected || !isTauriEnv()) break;
+        if (connected) {
+          connectedNow = true;
+          break;
+        }
+        if (!isTauriEnv()) break;
         await new Promise((r) => setTimeout(r, 350));
+      }
+      if (!cancelled && connectedNow && !isTray && !startupUpdateCheckedRef.current) {
+        startupUpdateCheckedRef.current = true;
+        void runUpdateCheck({ silent: true, openModalOnUpdate: true });
       }
     };
     void boot();
     const timer = window.setInterval(() => {
-      if (!cancelled) void refresh();
+      if (!cancelled && !document.hidden) void refresh();
     }, 5000);
+    const onVisibilityChange = () => {
+      if (!cancelled && !document.hidden) void refresh();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [refresh]);
+  }, [isTray, refresh, runUpdateCheck]);
 
   const patchConfig = async (patch: DeepPartial<AntigravityOrbitConfig>) => {
     const next = await callDaemon<AntigravityOrbitConfig>('config.patch', { patch });
@@ -441,26 +488,7 @@ export function App() {
     }
   };
 
-  const handleCheckUpdate = async () => {
-    setCheckingUpdate(true);
-    setUpdateMessage(null);
-    try {
-      await ensureCoreDaemon();
-      const res = await callDaemon<UpdateCheckResult>('update.check');
-      if (res) {
-        setUpdateInfo(res);
-        setUpdateMessage(
-          res.hasUpdate
-            ? `发现新版本 v${res.latestVersion}（当前 v${res.currentVersion}）`
-            : `当前已是最新版本 v${res.currentVersion}`,
-        );
-      }
-    } catch (err) {
-      setUpdateMessage(err instanceof Error ? err.message : String(err));
-    } finally {
-      setCheckingUpdate(false);
-    }
-  };
+  const handleCheckUpdate = () => runUpdateCheck({ silent: false, openModalOnUpdate: true });
 
   const handleInstallUpdate = async () => {
     if (!updateInfo?.asset) return;
@@ -582,7 +610,7 @@ export function App() {
           </div>
           <div>
             <div className="brand-title">Antigravity Orbit</div>
-            <div className="brand-ver">v{status?.version ?? '0.1.5'}</div>
+            <div className="brand-ver">v{status?.version ?? '0.1.6'}</div>
           </div>
         </div>
 
@@ -1570,6 +1598,86 @@ export function App() {
         )}
         </div>
       </main>
+
+      {updateModalOpen && updateInfo?.hasUpdate && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="orbit-update-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !installingUpdate) setUpdateModalOpen(false);
+          }}
+        >
+          <div className="modal-card">
+            <div className="modal-head">
+              <div>
+                <span className="pill ok" style={{ marginBottom: 8 }}>
+                  发现新版本 v{updateInfo.latestVersion}
+                </span>
+                <h2 id="orbit-update-modal-title" style={{ fontSize: 16, fontWeight: 700 }}>
+                  {updateInfo.releaseName || `Antigravity Orbit v${updateInfo.latestVersion}`}
+                </h2>
+                <div className="muted" style={{ marginTop: 3 }}>
+                  当前版本 v{updateInfo.currentVersion} → 最新版本 v{updateInfo.latestVersion}
+                  {updateInfo.publishedAt ? ` · 发布于 ${updateInfo.publishedAt.slice(0, 10)}` : ''}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={installingUpdate}
+                onClick={() => setUpdateModalOpen(false)}
+                aria-label="关闭更新弹窗"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="modal-notes-label">本版本更新内容</div>
+            <pre className="modal-notes">
+              {updateInfo.releaseNotes.trim() ||
+                '该版本暂未附带详细更新日志，建议更新以获取最新功能与稳定性改进。'}
+            </pre>
+
+            {updateMessage && (
+              <p className="muted" style={{ marginTop: 10 }}>
+                {updateMessage}
+              </p>
+            )}
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={installingUpdate}
+                onClick={() => setUpdateModalOpen(false)}
+              >
+                暂不更新
+              </button>
+              {updateInfo.asset ? (
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={installingUpdate}
+                  onClick={() => void handleInstallUpdate()}
+                >
+                  {installingUpdate ? '正在下载并准备安装...' : `立即更新 v${updateInfo.latestVersion}`}
+                </button>
+              ) : (
+                <a
+                  className="btn primary"
+                  href={updateInfo.releaseUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  前往 Release 页面下载
+                </a>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -79,6 +79,22 @@ export function discoverCdpEndpoint(overrideFiles?: string[]): DiscoveredCdpEndp
   return null;
 }
 
+export function isWorkbenchCdpTarget(t: CdpPageTarget): boolean {
+  if (t.type !== 'page' || typeof t.webSocketDebuggerUrl !== 'string') return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(t.url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  if (!isLoopback) return false;
+  if (parsed.pathname.startsWith('/devtools/')) return false;
+  return true;
+}
+
 export async function listCdpPageTargets(port: number): Promise<CdpPageTarget[]> {
   const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
     signal: AbortSignal.timeout(2000),
@@ -87,10 +103,5 @@ export async function listCdpPageTargets(port: number): Promise<CdpPageTarget[]>
     throw new Error(`CDP /json/list failed with HTTP ${res.status}`);
   }
   const targets = (await res.json()) as CdpPageTarget[];
-  return targets.filter(
-    (t) =>
-      t.type === 'page' &&
-      typeof t.webSocketDebuggerUrl === 'string' &&
-      (t.url.startsWith('http://') || t.url.startsWith('https://')),
-  );
+  return targets.filter(isWorkbenchCdpTarget);
 }

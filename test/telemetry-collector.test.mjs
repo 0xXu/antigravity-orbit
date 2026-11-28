@@ -6,6 +6,7 @@ import {
   buildQuotaAndHudFromProbe,
   formatResetCountdown,
   inferModelFamily,
+  inferQuotaGroupFamily,
   inferQuotaStatus,
   isAntigravityMainProcess,
 } from '../packages/core/dist/main.js';
@@ -117,6 +118,116 @@ describe('core/telemetry: collector normalization and UsageLedger ingestion', ()
     } finally {
       ledger.close();
     }
+  });
+
+  it('classifies unified Gemini quota pools mentioning Argon in description as gemini while preserving dedicated Argon pools', () => {
+    const unifiedGeminiPool = {
+      id: 'gemini',
+      name: 'Gemini Models',
+      displayName: 'Gemini Models',
+      description:
+        'Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Orchestrator (Argon)',
+      buckets: [
+        { id: 'gemini-5h', displayName: 'Five Hour Limit', window: '5h', remainingFraction: 0.85, resetIso: null },
+        { id: 'gemini-weekly', displayName: 'Weekly Limit', window: 'weekly', remainingFraction: 0.7, resetIso: null },
+      ],
+    };
+    const dedicatedArgonPool = {
+      id: 'gemini-argon-wtu',
+      name: 'Gemini (Argon)',
+      displayName: 'Gemini (Argon)',
+      description: 'Models within this group: Gemini 4 Argon',
+      buckets: [
+        { id: 'gemini-argon-wtu-weekly', displayName: 'Weekly Limit', window: 'weekly', remainingFraction: 0.4, resetIso: null },
+      ],
+    };
+    const argonByWindowId = {
+      id: 'group-3',
+      name: 'Quota Group 3',
+      buckets: [
+        { id: 'gemini-argon-wtu-weekly', displayName: 'Weekly Limit', window: 'weekly', remainingFraction: 0.5, resetIso: null },
+      ],
+    };
+
+    assert.equal(inferQuotaGroupFamily(unifiedGeminiPool), 'gemini');
+    assert.equal(inferQuotaGroupFamily(dedicatedArgonPool), 'argon');
+    assert.equal(inferQuotaGroupFamily(argonByWindowId), 'argon');
+
+    const { hud, accountQuota } = buildQuotaAndHudFromProbe(
+      {
+        email: 'pool@example.com',
+        name: 'Pool User',
+        activeCid: null,
+        activity: 'idle',
+        activeSubagents: 0,
+        activeSubagentNames: [],
+        contextUsed: 0,
+        contextLimit: 512_000,
+        contextEstimated: false,
+        compactionCount: 0,
+        modelConfigs: [
+          { label: 'Gemini 4 Argon', modelId: 'gemini-4-argon', remainingFraction: 0.9, resetIso: null },
+        ],
+        quotaGroups: [unifiedGeminiPool],
+        generatorUsages: [],
+      },
+      { environment: 'local', nowMs: Date.parse('2026-11-26T12:00:00Z') },
+    );
+    assert.equal(hud.quotas?.[0]?.provider, 'gemini');
+    assert.equal(hud.quotas?.[0]?.label, 'Gemini');
+    assert.equal(accountQuota?.models?.[0]?.effectiveRemainingFraction, 0.7);
+  });
+
+  it('preserves previous HUD turn metrics when trajectory polling is skipped on idle ticks', () => {
+    const previousHud = {
+      conversationId: 'cid-123',
+      activity: 'idle',
+      turns: 4,
+      currentTurnMs: 2200,
+      avgTps: 88.5,
+      ttftMs: 310,
+      activeSubagents: 0,
+      activeSubagentNames: [],
+      totalTokens: 54000,
+      cacheHitRate: 0.85,
+      estimatedCostUsd: 0.12,
+      cacheSavedUsd: 0.45,
+      contextUsed: 120000,
+      contextLimit: 512000,
+      contextEstimated: false,
+      compactionCount: 0,
+      currentModel: 'Gemini 4 Neon (High)',
+      currentRole: 'executor',
+      pastModels: [],
+      isRemoteSsh: false,
+    };
+
+    const { hud } = buildQuotaAndHudFromProbe(
+      {
+        email: 'idle@example.com',
+        name: 'Idle User',
+        activeCid: 'cid-123',
+        activity: 'idle',
+        activeSubagents: 1,
+        activeSubagentNames: ['Researcher'],
+        contextUsed: 125000,
+        contextLimit: 512000,
+        contextEstimated: false,
+        compactionCount: 0,
+        modelConfigs: [],
+        quotaGroups: [],
+        generatorUsages: [],
+        trajectorySkipped: true,
+      },
+      { environment: 'local', previousHud, nowMs: Date.parse('2026-11-26T12:00:00Z') },
+    );
+
+    assert.equal(hud.turns, 4);
+    assert.equal(hud.avgTps, 88.5);
+    assert.equal(hud.ttftMs, 310);
+    assert.equal(hud.currentModel, 'Gemini 4 Neon (High)');
+    assert.equal(hud.activeSubagents, 1);
+    assert.equal(hud.contextUsed, 125000);
   });
 });
 

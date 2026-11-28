@@ -26,15 +26,20 @@ interface LedgerRow {
 
 export class UsageLedger {
   private readonly db: DatabaseSync;
+  private readonly isMemory: boolean;
+  private readonly insertStmt: ReturnType<DatabaseSync['prepare']>;
+  private insertsSinceCheckpoint = 0;
 
   constructor(dbPath: string) {
-    if (dbPath !== ':memory:') {
+    this.isMemory = dbPath === ':memory:';
+    if (!this.isMemory) {
       ensurePrivateDir(path.dirname(dbPath));
     }
     this.db = new DatabaseSync(dbPath);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
+      PRAGMA wal_autocheckpoint = 200;
       CREATE TABLE IF NOT EXISTS usage_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         trajectory_id TEXT NOT NULL,
@@ -63,6 +68,14 @@ export class UsageLedger {
       CREATE INDEX IF NOT EXISTS idx_usage_day
         ON usage_events(day_key);
     `);
+    this.insertStmt = this.db.prepare(`
+      INSERT OR IGNORE INTO usage_events (
+        trajectory_id, execution_id, account_email, environment, ssh_host,
+        raw_model, folded_model, timestamp_ms, day_key, context_tokens,
+        input_uncached, cache_read, cache_write, output_thinking, output_reply,
+        duration_ms, ttft_ms, cost_usd, cache_saved_usd
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
   }
 
   /**
@@ -78,16 +91,7 @@ export class UsageLedger {
     );
     const dayKey = new Date(input.timestampMs).toISOString().slice(0, 10);
 
-    const stmt = this.db.prepare(`
-      INSERT OR IGNORE INTO usage_events (
-        trajectory_id, execution_id, account_email, environment, ssh_host,
-        raw_model, folded_model, timestamp_ms, day_key, context_tokens,
-        input_uncached, cache_read, cache_write, output_thinking, output_reply,
-        duration_ms, ttft_ms, cost_usd, cache_saved_usd
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    const info = stmt.run(
+    const info = this.insertStmt.run(
       input.trajectoryId,
       input.executionId,
       input.accountEmail,
@@ -109,7 +113,24 @@ export class UsageLedger {
       cacheSavedUsd,
     );
 
-    return Number(info.changes) > 0;
+    const inserted = Number(info.changes) > 0;
+    if (inserted && !this.isMemory) {
+      this.insertsSinceCheckpoint += 1;
+      if (this.insertsSinceCheckpoint >= 50) {
+        this.insertsSinceCheckpoint = 0;
+        this.checkpoint();
+      }
+    }
+    return inserted;
+  }
+
+  checkpoint(): void {
+    if (this.isMemory) return;
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(PASSIVE);');
+    } catch {
+      // Ignore transient checkpoint busy errors
+    }
   }
 
   summarize(filter: UsageFilter = {}): UsageSummary {
@@ -243,6 +264,7 @@ export class UsageLedger {
   }
 
   close(): void {
+    this.checkpoint();
     this.db.close();
   }
 }

@@ -1021,14 +1021,8 @@
           const targets = matchedVp ? [matchedVp] : vps;
           for (const vp of targets) {
             sa(vp, 'data-ag-cs-stage-glide', dir);
-            const kids = vp.children ? AF(vp.children) : [];
-            const glideKids = kids.slice(M.max(0, kids.length - 3));
-            for (const ch of glideKids) sa(ch, 'data-ag-cs-glide-item', dir);
             scheduleTransient(() => {
               if (isConn(vp) && ga(vp, 'data-ag-cs-stage-glide') === dir) ra(vp, 'data-ag-cs-stage-glide');
-              for (const ch of glideKids) {
-                if (isConn(ch) && ga(ch, 'data-ag-cs-glide-item') === dir) ra(ch, 'data-ag-cs-glide-item');
-              }
             }, 220);
           }
         }
@@ -1320,7 +1314,6 @@
             'data-ag-cs-caustic',
             'data-ag-cs-fiber-camp',
             'data-ag-cs-stage-glide',
-            'data-ag-cs-glide-item',
             'data-ag-cs-sonar',
           ]) {
             for (const el of qsa(d, `[${attr}]`)) ra(el, attr);

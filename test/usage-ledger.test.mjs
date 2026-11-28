@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 
 import {
@@ -168,6 +171,37 @@ describe('core/ledger/store: UsageLedger', () => {
       assert.equal(recentOnly.heatmap[0].date, '2026-11-26');
     } finally {
       ledger.close();
+    }
+  });
+
+  it('checkpoints WAL cleanly on file-backed usage databases without losing deduplication', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antigravity-orbit-ledger-'));
+    const dbPath = path.join(tmpDir, 'usage.sqlite');
+    const ledger = new UsageLedger(dbPath);
+    try {
+      const inserted = ledger.record({
+        trajectoryId: 'traj-wal',
+        executionId: 'exec-1',
+        accountEmail: 'wal@example.com',
+        environment: 'local',
+        rawModel: 'gemini-2.5-pro-high',
+        timestampMs: Date.parse('2026-11-26T10:00:00Z'),
+        contextTokens: 50_000,
+        tokens: {
+          inputUncached: 1_000,
+          cacheRead: 9_000,
+          cacheWrite: 0,
+          outputThinking: 500,
+          outputReply: 500,
+        },
+        durationMs: 2000,
+      });
+      assert.equal(inserted, true);
+      ledger.checkpoint();
+      assert.equal(ledger.summarize().totalRequests, 1);
+    } finally {
+      ledger.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

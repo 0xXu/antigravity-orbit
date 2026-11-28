@@ -615,10 +615,9 @@
       };
       if (convAura) {
         if (convAura.seatParent !== seatParent || convAura.convView !== convView || !convAura.host.isConnected || !convAura.canvas.isConnected) {
-          const switchedPane = convAura.convView !== convView;
           const nowRe = readNowMs();
           const [runRe, phaseRe] = readPhase();
-          const canDeferRelayout = !switchedPane && !convAura.backingReleased && !!(convAura.ro) && convAura.width > 0 && convAura.height > 0 && typeof requestAnimationFrame === 'function' && !document.hidden;
+          const canDeferRelayout = !convAura.backingReleased && !!(convAura.ro) && convAura.width > 0 && convAura.height > 0 && typeof requestAnimationFrame === 'function' && !document.hidden;
           const [reW, reH] = canDeferRelayout ? [0, 0] : readSize();
           try { convAura.ro?.disconnect(); } catch {}
           convAura.seatParent = seatParent;

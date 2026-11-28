@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -119,5 +120,38 @@ describe('runtime/channels: build manifest and DiskChannelLoader', () => {
       isThinking: false,
     });
     assert.equal(coexist.getState().mountedOrbit, false);
+  });
+
+  it('preserves optics engine motion, spinner, crystal slider, and selector perf invariants', () => {
+    const opticsDir = path.resolve(__dirname, '../packages/runtime/src/optics-engine');
+    const styleCss = fs.readFileSync(path.join(opticsDir, 'style.css'), 'utf8');
+    const uiRuntime = fs.readFileSync(path.join(opticsDir, 'ui-runtime.js'), 'utf8');
+    const crystalJs = fs.readFileSync(path.join(opticsDir, 'model-glyph-crystal.js'), 'utf8');
+    const convAuraJs = fs.readFileSync(path.join(opticsDir, 'conv-aura.js'), 'utf8');
+    const choreoJs = fs.readFileSync(path.join(opticsDir, 'stream-choreography.js'), 'utf8');
+
+    assert.ok(
+      styleCss.includes('@keyframes ag-cs-orbit-spin{0%{transform:rotate(0deg);}to{transform:rotate(360deg);}}'),
+      'spinner keyframes must declare explicit 0% -> 360deg rotation',
+    );
+    assert.ok(
+      styleCss.includes('button:not(.agy-scroll-bottom)'),
+      'subtle motion transform reset must exclude .agy-scroll-bottom',
+    );
+    assert.equal(styleCss.includes('ag-cs-glide-item'), false);
+    assert.equal(choreoJs.includes('data-ag-cs-glide-item'), false);
+    assert.equal(convAuraJs.includes('!switchedPane'), false);
+
+    const panelFnStart = crystalJs.indexOf('const syncModelSelectorPanel');
+    const panelFnEnd = crystalJs.indexOf('isEffortSliderOff()', panelFnStart);
+    assert.ok(panelFnStart > 0 && panelFnEnd > panelFnStart);
+    const panelHead = crystalJs.slice(panelFnStart, panelFnEnd);
+    assert.equal(panelHead.includes('if (!isComposerRestyleEnabled() || !panel)'), false);
+    assert.ok(panelHead.includes('if (isComposerRestyleEnabled()) syncPanelRowGlyphs(panel);'));
+
+    assert.ok(uiRuntime.includes("const DIRTY_KEYS = 'f|t|r|s|a|c|b|o|l|tk|cf|g|m|mp'.split('|');"));
+    assert.ok(uiRuntime.includes('/color|opacity|shadow|fill|stroke|filter|outline/i.test(pn)'));
+    assert.ok(uiRuntime.includes('smoothCaretCtl.sync(false, false, false);'));
+    assert.ok(uiRuntime.includes('if (flags.mp) modelGlyphCtl.syncModelSelectorPanel(latestPrimaryModelInfo);'));
   });
 });

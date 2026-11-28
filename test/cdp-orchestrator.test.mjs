@@ -14,6 +14,7 @@ import {
   assertLoopbackWsUrl,
   discoverCdpEndpoint,
   invokeRemoteWindowRpc,
+  isWorkbenchCdpTarget,
   probeSshRemoteContext,
 } from '../packages/core/dist/main.js';
 
@@ -363,5 +364,38 @@ describe('core/ssh: remote context probing and window RPC', () => {
 
     await assert.rejects(() => invokeRemoteWindowRpc(mock, 42, 'https://evil.example/rpc'), /non-relative/);
     await assert.rejects(() => invokeRemoteWindowRpc(mock, 42, '/rpc/fail'), /HTTP 500/);
+  });
+
+  it('filters CDP targets to loopback workbench pages and skips external sites and devtools', () => {
+    assert.equal(
+      isWorkbenchCdpTarget({
+        id: 'wb-1',
+        type: 'page',
+        title: 'Antigravity',
+        url: 'https://127.0.0.1:57306/c/1234',
+        webSocketDebuggerUrl: 'ws://127.0.0.1:57304/devtools/page/wb-1',
+      }),
+      true,
+    );
+    assert.equal(
+      isWorkbenchCdpTarget({
+        id: 'ext-1',
+        type: 'page',
+        title: 'External Page',
+        url: 'https://github.com/0xXu/antigravity-orbit',
+        webSocketDebuggerUrl: 'ws://127.0.0.1:57304/devtools/page/ext-1',
+      }),
+      false,
+    );
+    assert.equal(
+      isWorkbenchCdpTarget({
+        id: 'dt-1',
+        type: 'page',
+        title: 'DevTools',
+        url: 'http://127.0.0.1:57304/devtools/inspector.html',
+        webSocketDebuggerUrl: 'ws://127.0.0.1:57304/devtools/page/dt-1',
+      }),
+      false,
+    );
   });
 });

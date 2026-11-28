@@ -15,6 +15,7 @@ interface ProtoTimestamp {
 }
 
 interface RawRendererQuotaBucket {
+  readonly id?: string;
   readonly displayName?: string;
   readonly window?: string;
   readonly remainingFraction?: number | null;
@@ -22,8 +23,19 @@ interface RawRendererQuotaBucket {
 }
 
 interface RawRendererQuotaGroup {
+  readonly id?: string;
+  readonly groupId?: string;
+  readonly name?: string;
+  readonly label?: string;
   readonly displayName?: string;
+  readonly description?: string;
   readonly buckets?: readonly RawRendererQuotaBucket[];
+  readonly windows?: {
+    readonly '5h'?: RawRendererQuotaBucket;
+    readonly weekly?: RawRendererQuotaBucket;
+  };
+  readonly fiveHour?: RawRendererQuotaBucket;
+  readonly weekly?: RawRendererQuotaBucket;
 }
 
 interface RawRendererModelConfig {
@@ -61,6 +73,7 @@ export interface LiveTelemetryProbeResult {
   readonly modelConfigs: readonly RawRendererModelConfig[];
   readonly quotaGroups: readonly RawRendererQuotaGroup[];
   readonly generatorUsages: readonly RawGeneratorUsage[];
+  readonly trajectorySkipped?: boolean;
 }
 
 export function formatResetCountdown(resetIso: string | null, nowMs = Date.now()): string | null {
@@ -84,6 +97,18 @@ export function inferQuotaStatus(frac: number | null): HudProviderQuota['status'
   return 'low';
 }
 
+const QUOTA_ARGON_RE = /argon|wtu/i;
+const QUOTA_CLAUDE_RE = /claude|anthropic|sonnet|opus|haiku|gpt|openai/i;
+const QUOTA_GEMINI_RE = /gemini|google|neon|carbon|hydrogen|pro|flash/i;
+
+function matchQuotaFamilyText(text: string, descriptionFallback = false): string {
+  if (!descriptionFallback && QUOTA_ARGON_RE.test(text)) return 'argon';
+  if (QUOTA_CLAUDE_RE.test(text)) return 'claude';
+  if (QUOTA_GEMINI_RE.test(text)) return 'gemini';
+  if (descriptionFallback && QUOTA_ARGON_RE.test(text)) return 'argon';
+  return '';
+}
+
 export function inferModelFamily(text: string): string {
   const lower = text.toLowerCase();
   if (lower.includes('argon')) return 'argon';
@@ -94,11 +119,43 @@ export function inferModelFamily(text: string): string {
 }
 
 /**
+ * Classifies a quota pool by explicit structured identifiers before falling back
+ * to description text so unified Gemini pools listing Argon in description are
+ * preserved as `'gemini'` while dedicated Argon pools remain `'argon'`.
+ */
+export function inferQuotaGroupFamily(group: RawRendererQuotaGroup | string): string {
+  if (typeof group === 'string') return inferModelFamily(group);
+  const windowIds = [
+    ...(group.buckets ?? []).map((b) => b.id || ''),
+    group.windows?.['5h']?.id || group.fiveHour?.id || '',
+    group.windows?.weekly?.id || group.weekly?.id || '',
+  ];
+  const primary = [
+    group.id || '',
+    group.groupId || '',
+    group.name || '',
+    group.label || '',
+    group.displayName || '',
+    ...windowIds,
+  ].join(' ');
+  const explicit = matchQuotaFamilyText(primary, false);
+  if (explicit) return explicit;
+  if (group.description) {
+    const fallback = matchQuotaFamilyText(group.description, true);
+    if (fallback) return fallback;
+  }
+  return 'gemini';
+}
+
+/**
  * Builds a strictly read-only main-world expression that inspects Antigravity's
  * React Fiber LS client & AgentManager to extract numeric telemetry and quotas.
  * Strips all message text, prompts, and tool payloads inside the renderer.
  */
-export function buildLiveTelemetryProbeExpression(): string {
+export function buildLiveTelemetryProbeExpression(
+  opts: { includeTrajectory?: boolean } = {},
+): string {
+  const includeTrajectory = opts.includeTrajectory !== false;
   return `(async () => {
     const tsIso = (v) => {
       if (!v) return null;
@@ -172,6 +229,7 @@ export function buildLiveTelemetryProbeExpression(): string {
       modelConfigs: [],
       quotaGroups: [],
       generatorUsages: [],
+      trajectorySkipped: false,
     };
 
     const mCid = location.pathname.match(new RegExp('/c/([0-9a-f-]{36})', 'i'));
@@ -252,6 +310,7 @@ export function buildLiveTelemetryProbeExpression(): string {
               rem = b.remaining.remainingFraction;
             }
             buckets.push({
+              id: typeof b.id === 'string' ? b.id : '',
               displayName: String(b.displayName || ''),
               window: String(b.window || ''),
               remainingFraction: rem,
@@ -259,13 +318,18 @@ export function buildLiveTelemetryProbeExpression(): string {
             });
           }
           out.quotaGroups.push({
+            id: typeof g.id === 'string' ? g.id : '',
+            groupId: typeof g.groupId === 'string' ? g.groupId : '',
+            name: typeof g.name === 'string' ? g.name : '',
+            label: typeof g.label === 'string' ? g.label : '',
             displayName: String(g.displayName || ''),
+            description: typeof g.description === 'string' ? g.description : '',
             buckets,
           });
         }
       } catch {}
 
-      if (out.activeCid) {
+      if (out.activeCid && ${includeTrajectory ? 'true' : 'false'}) {
         try {
           const trajRes = await ls.getCascadeTrajectory({ cascadeId: out.activeCid });
           const traj = trajRes && trajRes.trajectory;
@@ -303,6 +367,8 @@ export function buildLiveTelemetryProbeExpression(): string {
             });
           }
         } catch {}
+      } else if (out.activeCid) {
+        out.trajectorySkipped = true;
       }
     }
 
@@ -317,6 +383,7 @@ export function buildQuotaAndHudFromProbe(
     sshHost?: string;
     ledger?: UsageLedger;
     nowMs?: number;
+    previousHud?: HudMetricsSnapshot | null;
   },
 ): { accountQuota: AccountQuotaSummary | null; hud: HudMetricsSnapshot } {
   const nowMs = opts.nowMs ?? Date.now();
@@ -372,7 +439,7 @@ export function buildQuotaAndHudFromProbe(
   const hudQuotas: HudProviderQuota[] = [];
 
   for (const g of probe.quotaGroups) {
-    const fam = inferModelFamily(g.displayName || '');
+    const fam = inferQuotaGroupFamily(g);
     const windows: QuotaWindowSnapshot[] = [];
     let w5hFrac: number | null = null;
     let w5hReset: string | null = null;
@@ -427,7 +494,7 @@ export function buildQuotaAndHudFromProbe(
       modelId: cfg.label || id,
       family: fam,
       ownRemainingFraction: cfg.remainingFraction ?? null,
-      familyWindows: familyWindowsMap.get(fam) ?? [],
+      familyWindows: familyWindowsMap.get(fam) ?? (fam === 'argon' ? familyWindowsMap.get('gemini') ?? [] : []),
     });
   }
 
@@ -446,20 +513,33 @@ export function buildQuotaAndHudFromProbe(
         )
       : null;
 
+  const prevSameCid =
+    probe.trajectorySkipped &&
+    opts.previousHud &&
+    opts.previousHud.conversationId === (probe.activeCid ?? 'active')
+      ? opts.previousHud
+      : null;
+
   const ledgerSummary = opts.ledger?.summarize({ accountEmail: email, foldThinkingLevels: true });
-  const avgTps = totalStreamMs > 0 ? Number(((totalOutputTokens / totalStreamMs) * 1000).toFixed(1)) : 0;
-  const cacheHitRate = totalInputAll > 0 ? Number((totalCacheRead / totalInputAll).toFixed(4)) : ledgerSummary?.cacheHitRate ?? 0;
+  const avgTps =
+    totalStreamMs > 0
+      ? Number(((totalOutputTokens / totalStreamMs) * 1000).toFixed(1))
+      : prevSameCid?.avgTps ?? 0;
+  const cacheHitRate =
+    totalInputAll > 0
+      ? Number((totalCacheRead / totalInputAll).toFixed(4))
+      : prevSameCid?.cacheHitRate ?? ledgerSummary?.cacheHitRate ?? 0;
 
   const hud: HudMetricsSnapshot = {
     conversationId: probe.activeCid ?? 'active',
     activity: probe.activity,
-    turns: probe.generatorUsages.length || ledgerSummary?.totalRequests || 0,
-    currentTurnMs: probe.generatorUsages.at(-1)?.durationMs ?? 0,
+    turns: probe.generatorUsages.length || prevSameCid?.turns || ledgerSummary?.totalRequests || 0,
+    currentTurnMs: probe.generatorUsages.at(-1)?.durationMs ?? prevSameCid?.currentTurnMs ?? 0,
     avgTps,
-    ttftMs: lastTtftMs,
+    ttftMs: lastTtftMs ?? prevSameCid?.ttftMs ?? null,
     activeSubagents: probe.activeSubagents,
     activeSubagentNames: probe.activeSubagentNames,
-    totalTokens: totalTokens || ledgerSummary?.totalTokens || 0,
+    totalTokens: totalTokens || prevSameCid?.totalTokens || ledgerSummary?.totalTokens || 0,
     cacheHitRate,
     estimatedCostUsd: ledgerSummary?.estimatedCostUsd ?? 0,
     cacheSavedUsd: ledgerSummary?.cacheSavedUsd ?? 0,
@@ -467,7 +547,7 @@ export function buildQuotaAndHudFromProbe(
     contextLimit: probe.contextLimit || 512_000,
     contextEstimated: probe.contextEstimated,
     compactionCount: probe.compactionCount,
-    currentModel,
+    currentModel: currentModel !== 'Antigravity' ? currentModel : prevSameCid?.currentModel ?? currentModel,
     currentRole: 'executor',
     pastModels: [],
     isRemoteSsh: opts.environment === 'ssh',
@@ -480,6 +560,7 @@ export function buildQuotaAndHudFromProbe(
 
 export async function probeTargetLiveTelemetry(
   client: CdpClientLike,
+  opts: { includeTrajectory?: boolean } = {},
 ): Promise<LiveTelemetryProbeResult | null> {
   try {
     const res = await client.send<{ result?: { value?: string }; exceptionDetails?: unknown }>(
@@ -487,7 +568,7 @@ export async function probeTargetLiveTelemetry(
       {
         awaitPromise: true,
         returnByValue: true,
-        expression: buildLiveTelemetryProbeExpression(),
+        expression: buildLiveTelemetryProbeExpression(opts),
       },
     );
     if (res.exceptionDetails || typeof res.result?.value !== 'string') return null;

@@ -452,14 +452,15 @@
     const syncModelSelectorPanel = (primaryModelInfo) => {
       const panel = qs(docOf(), '[data-testid="model-selector-panel"]');
       syncModelMenuAttrs(panel);
-      if (!isComposerRestyleEnabled() || !panel) {
+      if (!panel) {
         clearPanelRowGlyphs();
-        if (mPanel || mBar) { teardownCrystalMount(); if (panel) syncModelMenuAttrs(panel); }
+        if (mPanel || mBar) teardownCrystalMount();
         return;
       }
       if (mPanel && mPanel !== panel) { teardownCrystalMount(); syncModelMenuAttrs(panel); }
 
-      syncPanelRowGlyphs(panel);
+      if (isComposerRestyleEnabled()) syncPanelRowGlyphs(panel);
+      else clearPanelRowGlyphs(panel);
       if (isEffortSliderOff()) { qa(panel, '[data-testid="orchestrator-effort-bar"]').forEach((b) => b.remove?.()); stopCrystalOnPanel(panel); return; }
       const isOrch = detectPanelIsOrchestrator(panel, primaryModelInfo);
       const isOrchTunable = isOrch && ga(panel, 'data-ces-orch-tunable') === 'true';
