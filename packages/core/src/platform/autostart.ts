@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -118,7 +118,10 @@ export function buildMacLaunchAgentPlist(spec: {
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
   <key>ThrottleInterval</key>
   <integer>5</integer>
   <key>ProcessType</key>
@@ -204,11 +207,24 @@ export function setAutoStartEnabled(enabled: boolean, opts: AutoStartOptions = {
         runLaunchctlQuiet(['bootstrap', `gui/${uid}`, plistPath]);
       }
     } else {
-      if (applyService) {
-        runLaunchctlQuiet(['bootout', `gui/${uid}/${MAC_DAEMON_LABEL}`]);
-      }
+      // Remove plist BEFORE bootout so SIGTERM under launchd never strands an orphan plist on disk
       if (fs.existsSync(plistPath)) {
         fs.rmSync(plistPath, { force: true });
+      }
+      if (applyService) {
+        if (process.env.ANTIGRAVITY_ORBIT_MANAGED_BY_LAUNCHD === '1') {
+          try {
+            const child = spawn('/bin/launchctl', ['bootout', `gui/${uid}/${MAC_DAEMON_LABEL}`], {
+              detached: true,
+              stdio: 'ignore',
+            });
+            child.unref();
+          } catch {
+            // Best-effort detached unload
+          }
+        } else {
+          runLaunchctlQuiet(['bootout', `gui/${uid}/${MAC_DAEMON_LABEL}`]);
+        }
       }
     }
 
@@ -247,4 +263,40 @@ export function setAutoStartEnabled(enabled: boolean, opts: AutoStartOptions = {
     supported: false,
     targetPath: '',
   };
+}
+
+export interface InstalledDaemonLocation {
+  readonly tracked: boolean;
+  readonly entryPath: string | null;
+  readonly appBundlePath: string | null;
+}
+
+/**
+ * Resolves the on-disk bundle/script paths when the daemon is executing from an
+ * installed application bundle so post-uninstall background processes self-terminate.
+ */
+export function resolveInstalledDaemonLocation(
+  entryPathRaw: string | undefined = process.argv[1],
+): InstalledDaemonLocation {
+  const trimmed = typeof entryPathRaw === 'string' ? entryPathRaw.trim() : '';
+  if (!trimmed) {
+    return { tracked: false, entryPath: null, appBundlePath: null };
+  }
+  const resolved = path.resolve(trimmed);
+  const normalized = resolved.replaceAll('\\', '/');
+  const appMarkerIdx = normalized.indexOf('.app/Contents/');
+  const appBundlePath = appMarkerIdx >= 0 ? resolved.slice(0, appMarkerIdx + 4) : null;
+  const isInstalledBundle = appBundlePath !== null || normalized.includes('/resources/core/');
+
+  if (!isInstalledBundle || !fs.existsSync(resolved)) {
+    return { tracked: false, entryPath: null, appBundlePath: null };
+  }
+  return { tracked: true, entryPath: resolved, appBundlePath };
+}
+
+export function isInstalledDaemonMissing(loc: InstalledDaemonLocation): boolean {
+  if (!loc.tracked) return false;
+  if (loc.entryPath && !fs.existsSync(loc.entryPath)) return true;
+  if (loc.appBundlePath && !fs.existsSync(loc.appBundlePath)) return true;
+  return false;
 }

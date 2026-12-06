@@ -412,7 +412,7 @@ export function App() {
     try {
       await callDaemon('cdp.ejectAll');
       await refresh();
-      setActionNotice('已安全卸载全部注入通道并还原 Antigravity 原生界面');
+      setActionNotice('已安全卸载全部注入通道并暂停自动接管（点击「重连 CDP」可恢复注入）');
     } catch (err) {
       setDaemonError(err instanceof Error ? err.message : String(err));
     }
@@ -610,7 +610,7 @@ export function App() {
           </div>
           <div>
             <div className="brand-title">Antigravity Orbit</div>
-            <div className="brand-ver">v{status?.version ?? '0.1.6'}</div>
+            <div className="brand-ver">v{status?.version ?? '0.1.7'}</div>
           </div>
         </div>
 

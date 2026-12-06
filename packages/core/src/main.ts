@@ -17,7 +17,13 @@ import {
 import { ConfigStore } from './config/store.js';
 import { LocalIpcServer } from './ipc/server.js';
 import { resolvePaths } from './platform/paths.js';
-import { getAutoStartStatus, setAutoStartEnabled } from './platform/autostart.js';
+import {
+  getAutoStartStatus,
+  isInstalledDaemonMissing,
+  resolveInstalledDaemonLocation,
+  setAutoStartEnabled,
+  type InstalledDaemonLocation,
+} from './platform/autostart.js';
 import {
   detectAntigravityHostStatus,
   gracefulQuitAntigravity,
@@ -43,7 +49,7 @@ import {
   probeTargetLiveTelemetry,
 } from './telemetry/collector.js';
 
-const APP_VERSION = '0.1.6';
+const APP_VERSION = '0.1.7';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -88,6 +94,10 @@ export class AntigravityOrbitDaemon {
   private telemetryTimer: NodeJS.Timeout | null = null;
   private scanningInFlight = false;
   private telemetryInFlight = false;
+  private autoAttachPaused = false;
+  private installedLocation: InstalledDaemonLocation = resolveInstalledDaemonLocation();
+  private installedMissingSince: number | null = null;
+  private selfUninstalling = false;
   private lastPushedWallpaperSig = '';
   private lastBroadcastStatusSig = '';
   private readonly lastTrajectorySyncByTarget = new Map<
@@ -352,9 +362,38 @@ export class AntigravityOrbitDaemon {
     };
   }
 
+  private async checkAndHandleAppUninstalled(): Promise<boolean> {
+    if (!isInstalledDaemonMissing(this.installedLocation)) {
+      this.installedMissingSince = null;
+      return false;
+    }
+    this.bareHostDetected = false;
+    this.bareHostFirstSeenAt = null;
+    this.cdpPort = null;
+    if (this.installedMissingSince === null) {
+      this.installedMissingSince = Date.now();
+      return true;
+    }
+    // Debounce across two polls (~1.5s) to ignore transient atomic in-place app replacements
+    if (Date.now() - this.installedMissingSince < 1500) {
+      return true;
+    }
+    if (!this.selfUninstalling) {
+      this.selfUninstalling = true;
+      await this.stop();
+      if (!process.env.NODE_TEST_CONTEXT) {
+        setAutoStartEnabled(false);
+        process.exit(0);
+      }
+    }
+    return true;
+  }
+
   private async maybeAutoAttachBareHost(): Promise<void> {
     if (process.env.NODE_TEST_CONTEXT || process.env.ANTIGRAVITY_ORBIT_NO_LAUNCH === '1') return;
-    if (this.accountSwitchInProgress) return;
+    if (this.accountSwitchInProgress || this.autoAttachPaused || this.installedMissingSince !== null || this.selfUninstalling) {
+      return;
+    }
     if (!this.bareHostDetected || !this.configStore.get().autoAttachBareHost) {
       this.bareHostFirstSeenAt = null;
       return;
@@ -395,9 +434,17 @@ export class AntigravityOrbitDaemon {
   }
 
   private async scanAndAttach(): Promise<void> {
-    if (this.scanningInFlight) return;
+    if (this.scanningInFlight || this.selfUninstalling) return;
     this.scanningInFlight = true;
     try {
+      if (await this.checkAndHandleAppUninstalled()) {
+        return;
+      }
+      if (this.autoAttachPaused) {
+        this.bareHostDetected = false;
+        this.bareHostFirstSeenAt = null;
+        return;
+      }
       const endpoint = discoverCdpEndpoint();
       if (!endpoint) {
         this.cdpPort = null;
@@ -599,15 +646,22 @@ export class AntigravityOrbitDaemon {
       case 'config.applyPreset':
         return this.configStore.applyPreset(params?.preset as VisualBudgetMode);
       case 'cdp.reconnect':
+        this.autoAttachPaused = false;
         await this.scanAndAttach();
         await this.pollLiveTelemetry();
         return this.getStatus();
       case 'cdp.ejectAll':
+        this.autoAttachPaused = true;
+        this.bareHostDetected = false;
+        this.bareHostFirstSeenAt = null;
         await this.orchestrator.ejectAll();
+        this.broadcastStatusIfChanged();
         return this.getStatus();
       case 'antigravity.launch':
+        this.autoAttachPaused = false;
         return this.launchAntigravity();
       case 'antigravity.safeRestart':
+        this.autoAttachPaused = false;
         return this.safeRestartAntigravity();
       case 'autostart.status':
         return getAutoStartStatus();
