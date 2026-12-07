@@ -49,7 +49,7 @@ import {
   probeTargetLiveTelemetry,
 } from './telemetry/collector.js';
 
-const APP_VERSION = '0.1.7';
+const APP_VERSION = '0.1.8';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -634,6 +634,13 @@ export class AntigravityOrbitDaemon {
     switch (method) {
       case 'daemon.status':
         return this.getStatus();
+      case 'daemon.shutdown':
+        if (!process.env.NODE_TEST_CONTEXT) {
+          setTimeout(() => {
+            void this.stop().finally(() => process.exit(0));
+          }, 25).unref();
+        }
+        return { shuttingDown: true };
       case 'config.get':
         return this.configStore.get();
       case 'config.patch': {

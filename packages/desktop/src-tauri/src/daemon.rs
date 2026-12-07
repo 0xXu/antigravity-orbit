@@ -1,20 +1,140 @@
 use crate::ipc;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
+
+const EXPECTED_DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Default)]
 pub struct DaemonManager {
+    ensure_lock: Mutex<()>,
     child: Mutex<Option<Child>>,
+}
+
+fn extract_daemon_version_and_pid(status: &Value) -> (Option<&str>, Option<u32>) {
+    let version = status.get("version").and_then(Value::as_str);
+    let pid = status
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
+    (version, pid)
+}
+
+#[cfg(target_os = "macos")]
+fn current_uid() -> Option<String> {
+    let out = Command::new("id").arg("-u").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn wait_for_expected_daemon_version(expected_version: &str, timeout_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        if let Ok(status) = ipc::send_ipc_call("daemon.status", json!({})) {
+            let (ver, _) = extract_daemon_version_and_pid(&status);
+            if ver == Some(expected_version) {
+                return true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+fn wait_for_ipc_down(timeout_ms: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while Instant::now() < deadline {
+        if ipc::send_ipc_call("daemon.status", json!({})).is_err() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    ipc::send_ipc_call("daemon.status", json!({})).is_err()
+}
+
+fn terminate_pid(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    #[cfg(unix)]
+    {
+        let pid_str = pid.to_string();
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(Duration::from_millis(180));
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid_str])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 impl DaemonManager {
     pub fn ensure_started(&self, app: &AppHandle) -> Result<String, String> {
-        if ipc::send_ipc_call("daemon.status", json!({})).is_ok() {
-            return Ok("already-running".to_string());
+        let _ensure_guard = self
+            .ensure_lock
+            .lock()
+            .map_err(|_| "Daemon ensure lock poisoned".to_string())?;
+
+        if let Ok(status) = ipc::send_ipc_call("daemon.status", json!({})) {
+            let (running_version, running_pid) = extract_daemon_version_and_pid(&status);
+            if running_version == Some(EXPECTED_DAEMON_VERSION) {
+                return Ok("already-running".to_string());
+            }
+
+            // Replace stale background daemon left running across app upgrades.
+            self.stop();
+
+            #[cfg(target_os = "macos")]
+            if let Some(home) = dirs::home_dir() {
+                let plist = home.join("Library/LaunchAgents/dev.antigravityorbit.daemon.plist");
+                if plist.is_file() {
+                    if let Some(uid) = current_uid() {
+                        let _ = Command::new("/bin/launchctl")
+                            .args(["kickstart", "-k", &format!("gui/{uid}/dev.antigravityorbit.daemon")])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                        if wait_for_expected_daemon_version(EXPECTED_DAEMON_VERSION, 1_500) {
+                            return Ok("restarted-launchd".to_string());
+                        }
+                    }
+                }
+            }
+
+            let _ = ipc::send_ipc_call("daemon.shutdown", json!({}));
+            if !wait_for_ipc_down(450) {
+                if let Some(pid) = running_pid {
+                    terminate_pid(pid);
+                    let _ = wait_for_ipc_down(800);
+                }
+            }
+            ipc::remove_session_file();
         }
 
         let mut guard = self
@@ -239,5 +359,17 @@ mod tests {
             resolve_node_binary().is_some(),
             "Expected node binary to be discoverable on PATH or standard install locations"
         );
+    }
+
+    #[test]
+    fn extracts_daemon_version_and_pid_safely() {
+        let valid = json!({ "version": "0.1.7", "pid": 4321 });
+        assert_eq!(
+            extract_daemon_version_and_pid(&valid),
+            (Some("0.1.7"), Some(4321))
+        );
+
+        let missing_or_zero = json!({ "pid": 0 });
+        assert_eq!(extract_daemon_version_and_pid(&missing_or_zero), (None, None));
     }
 }

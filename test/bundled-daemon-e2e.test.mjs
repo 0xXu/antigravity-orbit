@@ -12,21 +12,47 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 const DAEMON_BUNDLE = path.join(ROOT_DIR, 'packages/desktop/src-tauri/resources/core/daemon.mjs');
 const CHANNELS_DIR = path.join(ROOT_DIR, 'packages/desktop/src-tauri/resources/channels');
 
+let nextReqSeq = 1;
+
 function sendIpc(endpoint, authToken, method, params = {}) {
   return new Promise((resolve, reject) => {
+    const reqId = `e2e-${Date.now()}-${nextReqSeq++}`;
     const sock = net.createConnection(endpoint);
     let buf = '';
+    let settled = false;
     sock.setEncoding('utf8');
-    sock.on('error', reject);
-    sock.on('data', (chunk) => {
-      buf += chunk;
-      const idx = buf.indexOf('\n');
-      if (idx !== -1) {
-        sock.end();
-        resolve(JSON.parse(buf.slice(0, idx)));
+    sock.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
       }
     });
-    sock.write(`${JSON.stringify({ id: `e2e-${Date.now()}`, authToken, method, params })}\n`);
+    sock.on('close', () => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`IPC socket closed before response for ${method}`));
+      }
+    });
+    sock.on('data', (chunk) => {
+      buf += chunk;
+      let idx = buf.indexOf('\n');
+      while (idx !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line.length > 0) {
+          const msg = JSON.parse(line);
+          // Skip asynchronous broadcast events (e.g. status.changed / config.changed)
+          if (msg.type !== 'event' && msg.id === reqId) {
+            settled = true;
+            sock.end();
+            resolve(msg);
+            return;
+          }
+        }
+        idx = buf.indexOf('\n');
+      }
+    });
+    sock.write(`${JSON.stringify({ id: reqId, authToken, method, params })}\n`);
   });
 }
 

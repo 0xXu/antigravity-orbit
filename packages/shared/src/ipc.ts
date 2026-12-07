@@ -32,6 +32,7 @@ export interface AutoStartStatus {
 
 export type IpcMethod =
   | 'daemon.status'
+  | 'daemon.shutdown'
   | 'config.get'
   | 'config.patch'
   | 'config.applyPreset'

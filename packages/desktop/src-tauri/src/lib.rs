@@ -18,6 +18,13 @@ fn ensure_daemon(app: AppHandle) -> Result<String, String> {
     app.state::<DaemonManager>().ensure_started(&app)
 }
 
+#[tauri::command]
+fn quit_for_update(app: AppHandle) {
+    let _ = ipc::send_ipc_call("daemon.shutdown", json!({}));
+    app.state::<DaemonManager>().stop();
+    app.exit(0);
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -32,7 +39,7 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .manage(DaemonManager::default())
-        .invoke_handler(tauri::generate_handler![ipc_call, ensure_daemon])
+        .invoke_handler(tauri::generate_handler![ipc_call, ensure_daemon, quit_for_update])
         .setup(move |app| {
             let _ = app.state::<DaemonManager>().ensure_started(app.handle());
 

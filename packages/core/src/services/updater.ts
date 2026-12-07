@@ -225,6 +225,7 @@ export class UpdateService {
       const child = spawn('cmd', ['/c', 'start', '', installerPath], {
         detached: true,
         stdio: 'ignore',
+        windowsHide: true,
       });
       child.unref();
       return true;

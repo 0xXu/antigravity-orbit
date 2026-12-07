@@ -61,6 +61,12 @@ fn resolve_session_path() -> Result<PathBuf, String> {
     }
 }
 
+pub(crate) fn remove_session_file() {
+    if let Ok(path) = resolve_session_path() {
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn read_ipc_response<R: BufRead>(reader: &mut R) -> Result<IpcResponse, String> {
     for _ in 0..16 {
         let mut line = String::new();

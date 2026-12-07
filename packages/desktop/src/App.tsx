@@ -500,6 +500,20 @@ export function App() {
         fileName: updateInfo.asset.name,
       });
       if (res) setUpdateMessage(res.message);
+      const isWin =
+        status?.platform === 'win32' ||
+        (typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent));
+      if (res?.opened && isTauriEnv() && isWin) {
+        setUpdateMessage(`${res.message}，正在关闭主程序以便安装程序完成替换...`);
+        window.setTimeout(async () => {
+          try {
+            const { invoke } = await import('@tauri-apps/api/core');
+            await invoke('quit_for_update');
+          } catch {
+            // Best-effort handoff to Windows installer
+          }
+        }, 350);
+      }
     } catch (err) {
       setUpdateMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -610,7 +624,7 @@ export function App() {
           </div>
           <div>
             <div className="brand-title">Antigravity Orbit</div>
-            <div className="brand-ver">v{status?.version ?? '0.1.7'}</div>
+            <div className="brand-ver">v{status?.version ?? '0.1.8'}</div>
           </div>
         </div>
 
