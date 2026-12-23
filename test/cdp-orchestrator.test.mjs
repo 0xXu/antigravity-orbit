@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import { DEFAULT_CONFIG, normalizeConfig } from '../packages/shared/dist/index.js';
 import {
+  AntigravityOrbitDaemon,
   CdpOrchestrator,
   DiskChannelLoader,
   ISOLATED_WORLD_NAME,
@@ -38,6 +39,9 @@ class MockCdpClient extends EventEmitter {
     if (method === 'Page.createIsolatedWorld') {
       return { executionContextId: 42 };
     }
+    if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+      return { identifier: String(this.calls.length) };
+    }
     if (method === 'Runtime.evaluate' && this.evalHandler) {
       return this.evalHandler(params);
     }
@@ -51,6 +55,32 @@ class MockCdpClient extends EventEmitter {
 }
 
 describe('core/cdp: discovery and loopback validation', () => {
+  it('waits for an in-flight startup scan before answering a manual reconnect', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-cdp-'));
+    const previousStateDir = process.env.ANTIGRAVITY_ORBIT_STATE_DIR;
+    process.env.ANTIGRAVITY_ORBIT_STATE_DIR = tmpDir;
+    let daemon;
+    try {
+      daemon = new AntigravityOrbitDaemon();
+      const scan = Promise.withResolvers();
+      const discovery = t.mock.method(daemon, 'checkAndHandleAppUninstalled', () => scan.promise);
+      const startup = daemon.scanAndAttach();
+      let answered = false;
+      const reconnect = daemon.handleIpcRequest('cdp.reconnect').then(() => { answered = true; });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(answered, false);
+      assert.equal(discovery.mock.callCount(), 1);
+      scan.resolve(true);
+      await Promise.all([startup, reconnect]);
+      assert.equal(answered, true);
+    } finally {
+      if (previousStateDir === undefined) delete process.env.ANTIGRAVITY_ORBIT_STATE_DIR;
+      else process.env.ANTIGRAVITY_ORBIT_STATE_DIR = previousStateDir;
+      await daemon?.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('accepts loopback ws:// URLs and rejects non-loopback, non-ws, or credentialed URLs', () => {
     assert.doesNotThrow(() => assertLoopbackWsUrl('ws://127.0.0.1:9222/devtools/browser/abc'));
     assert.doesNotThrow(() => assertLoopbackWsUrl('ws://localhost:9222/devtools/browser/abc'));
@@ -92,6 +122,134 @@ describe('core/cdp: discovery and loopback validation', () => {
 });
 
 describe('core/cdp: CdpOrchestrator lifecycle and security guards', () => {
+  it('restores only the top-frame isolated world after a reload, including updates made during navigation', async () => {
+    const patches = [];
+    const orchestrator = new CdpOrchestrator(new DiskChannelLoader(CHANNELS_DIR), {
+      onConfigPatchFromPage: (patch) => patches.push(patch),
+      onOpenConsoleFromPage: () => {},
+    });
+    const client = new MockCdpClient();
+    const config = normalizeConfig({ optics: { wallpaper: true, wallpaperPath: '/tmp/movie.mp4' } });
+    const target = await orchestrator.attachTarget(
+      { id: 'page', title: 'Antigravity', url: 'http://localhost/' },
+      client,
+      config,
+    );
+    await orchestrator.pushWallpaperSource('http://localhost/movie', 'video/mp4');
+    const binding = (executionContextId) => client.emit('event', 'Runtime.bindingCalled', {
+      executionContextId, name: '__antigravityOrbitSetting', payload: '{"theme":"warm"}',
+    });
+    const created = (id, frameId, name = ISOLATED_WORLD_NAME) => client.emit('event', 'Runtime.executionContextCreated', {
+      context: { id, name, auxData: { frameId } },
+    });
+    client.calls.length = 0;
+    client.emit('event', 'Runtime.executionContextsCleared', {});
+    client.emit('event', 'Page.frameNavigated', { frame: { id: 'main-frame-2', url: 'http://localhost/' } });
+    client.emit('event', 'Page.frameNavigated', { frame: { id: 'child', parentId: 'main-frame-2' } });
+    created(43, 'child');
+    created(44, 'main-frame-2', '');
+    created(45, 'main-frame-1');
+    binding(42);
+    binding(43);
+    binding(44);
+    binding(45);
+    await orchestrator.reconcileAll(normalizeConfig({ theme: 'alabaster' }, config));
+    await orchestrator.pushHudSnapshot({ conversationId: 'updated-during-reload' }, target);
+    assert.equal(patches.length, 0);
+    assert.equal(client.calls.length, 0);
+
+    created(46, 'main-frame-2');
+    created(47, 'child');
+    binding(42);
+    binding(46);
+    binding(47);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(target.contextId, 46);
+    assert.equal(patches.length, 1);
+    const evaluations = client.calls.filter((c) => c.method === 'Runtime.evaluate');
+    assert.ok(evaluations.every((c) => c.params.contextId === 46));
+    assert.ok(evaluations.some((c) => /applyConfig.*"theme":"alabaster"/.test(c.params.expression)));
+    assert.ok(evaluations.some((c) => /updateHud.*updated-during-reload/.test(c.params.expression)));
+    assert.ok(evaluations.some((c) => /setWallpaperSource.*movie/.test(c.params.expression)));
+    assert.ok(!client.calls.some((c) => c.method === 'Page.addScriptToEvaluateOnNewDocument'));
+  });
+
+  it('isolates a closing target from healthy windows and keeps each HUD scoped to its page', async () => {
+    const orchestrator = new CdpOrchestrator(new DiskChannelLoader(CHANNELS_DIR), {
+      onConfigPatchFromPage: () => {},
+      onOpenConsoleFromPage: () => {},
+    });
+    const a = new MockCdpClient();
+    const b = new MockCdpClient();
+    const attach = (id, client) => orchestrator.attachTarget(
+      { id, title: id, url: 'http://localhost/' }, client, DEFAULT_CONFIG,
+    );
+    const local = await attach('local', a);
+    const ssh = await attach('ssh', b);
+    await orchestrator.pushHudSnapshot({ conversationId: 'remote-only' }, ssh);
+    assert.ok(!a.calls.some((c) => /remote-only/.test(c.params.expression)));
+    a.evalHandler = () => { throw new Error('CDP connection closed'); };
+    await orchestrator.pushHudSnapshot({ conversationId: 'local-only' }, local);
+    await orchestrator.reconcileAll(DEFAULT_CONFIG);
+    assert.ok(!b.calls.some((c) => /local-only/.test(c.params.expression)));
+    assert.ok(b.calls.some((c) => /updateHud.*remote-only/.test(c.params.expression)));
+    assert.deepEqual(orchestrator.getAttachedTargets(), [ssh]);
+    const replacement = await attach('local', new MockCdpClient());
+    a.emit('close');
+    assert.deepEqual(orchestrator.getAttachedTargets(), [ssh, replacement]);
+  });
+
+  it('ignores late failures and RPC replies from a previous document, then detaches on origin change', async () => {
+    const rpc = Promise.withResolvers();
+    const orchestrator = new CdpOrchestrator(new DiskChannelLoader(CHANNELS_DIR), {
+      onConfigPatchFromPage: () => {},
+      onOpenConsoleFromPage: () => {},
+      onRuntimeRpcFromPage: () => rpc.promise,
+    });
+    const client = new MockCdpClient();
+    const target = await orchestrator.attachTarget(
+      { id: 'page', title: 'Antigravity', url: 'http://localhost/' }, client, DEFAULT_CONFIG,
+    );
+    client.calls.length = 0;
+    const oldHud = Promise.withResolvers();
+    client.evalHandler = ({ contextId }) => contextId === 42 ? oldHud.promise : {};
+    client.emit('event', 'Runtime.bindingCalled', {
+      executionContextId: 42, name: '__antigravityOrbitRpc', payload: '{"id":"old","method":"diff.file"}',
+    });
+    const push = orchestrator.pushHudSnapshot({ conversationId: 'loading' }, target);
+    client.emit('event', 'Runtime.executionContextDestroyed', { executionContextId: 42 });
+    client.emit('event', 'Runtime.executionContextCreated', {
+      context: { id: 43, name: ISOLATED_WORLD_NAME, auxData: { frameId: 'main-frame-1' } },
+    });
+    rpc.resolve({ diff: 'prior document' });
+    oldHud.reject(new Error('Cannot find context with specified id'));
+    await push;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(client.closed, false);
+    assert.ok(!client.calls.some((c) => /resolveRpc/.test(c.params.expression)));
+    assert.ok(client.calls.some((c) => c.params.contextId === 43 && /updateHud/.test(c.params.expression)));
+    client.emit('event', 'Page.frameNavigated', { frame: { id: 'main-frame-1', url: 'https://example.org/' } });
+    assert.equal(client.closed, true);
+  });
+
+  it('contains rejected page-driven reconciliations and retries on the next discovery scan', async () => {
+    const orchestrator = new CdpOrchestrator(new DiskChannelLoader(CHANNELS_DIR), {
+      onConfigPatchFromPage: () => {},
+      onOpenConsoleFromPage: () => {},
+    });
+    const client = new MockCdpClient();
+    await orchestrator.attachTarget(
+      { id: 'page', title: 'Antigravity', url: 'http://localhost/' }, client, DEFAULT_CONFIG,
+    );
+    client.evalHandler = () => { throw new Error('Cannot find context with specified id'); };
+    client.emit('event', 'Runtime.bindingCalled', {
+      executionContextId: 42, name: '__antigravityOrbitUiState', payload: '{"settingsOpen":true}',
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(client.closed, true);
+    assert.deepEqual(orchestrator.getAttachedTargets(), []);
+  });
+
   it('creates an isolated world, skips unchanged channel hashes, and symmetrically disposes disabled channels', async () => {
     const loader = new DiskChannelLoader(CHANNELS_DIR);
     const orchestrator = new CdpOrchestrator(loader, {

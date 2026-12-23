@@ -92,7 +92,7 @@ export class AntigravityOrbitDaemon {
   private cdpPort: number | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private telemetryTimer: NodeJS.Timeout | null = null;
-  private scanningInFlight = false;
+  private scanningInFlight: Promise<void> | null = null;
   private telemetryInFlight = false;
   private autoAttachPaused = false;
   private installedLocation: InstalledDaemonLocation = resolveInstalledDaemonLocation();
@@ -153,7 +153,9 @@ export class AntigravityOrbitDaemon {
 
     this.configStore.on('changed', (nextConfig) => {
       this.ipc.broadcast({ type: 'event', event: 'config.changed', payload: nextConfig });
-      void this.reconcileWithSideEffects(nextConfig);
+      void this.reconcileWithSideEffects(nextConfig).catch((error) => {
+        console.warn('Unable to sync configuration to CDP targets', error);
+      });
     });
   }
 
@@ -204,9 +206,6 @@ export class AntigravityOrbitDaemon {
         // Ignore invalid wallpaper path
       }
     }
-    if (this.latestHud) {
-      await this.orchestrator.pushHudSnapshot(this.latestHud);
-    }
   }
 
   private async pollLiveTelemetry(): Promise<void> {
@@ -224,6 +223,8 @@ export class AntigravityOrbitDaemon {
 
       const now = Date.now();
       for (const target of targets) {
+        const { contextId } = target;
+        if (contextId === null) continue;
         const prevSync = this.lastTrajectorySyncByTarget.get(target.id);
         const needTrajInitially =
           !prevSync || prevSync.activity !== 'idle' || now - prevSync.syncedAt >= 30_000;
@@ -239,7 +240,7 @@ export class AntigravityOrbitDaemon {
           probe =
             (await probeTargetLiveTelemetry(target.client, { includeTrajectory: true })) ?? probe;
         }
-        if (!probe) continue;
+        if (!probe || contextId !== target.contextId) continue;
 
         if (!probe.trajectorySkipped) {
           this.lastTrajectorySyncByTarget.set(target.id, {
@@ -261,19 +262,21 @@ export class AntigravityOrbitDaemon {
           environment: target.isRemoteSsh ? 'ssh' : 'local',
           sshHost: target.sshHost,
           ledger: this.ledger,
-          previousHud: this.latestHud,
+          previousHud: target.latestHud,
         });
 
         if (accountQuota) {
           freshQuotas.push(accountQuota);
         }
         this.latestHud = hud;
-        await this.orchestrator.pushHudSnapshot(hud);
+        await this.orchestrator.pushHudSnapshot(hud, target);
       }
 
       if (freshQuotas.length > 0) {
         this.quotaSnapshots = freshQuotas;
       }
+    } catch (error) {
+      console.warn('Unable to refresh live telemetry', error);
     } finally {
       this.telemetryInFlight = false;
     }
@@ -319,7 +322,9 @@ export class AntigravityOrbitDaemon {
       spawnAntigravityWithCdp(this.configStore.get().proxy);
     }
     this.pollTimer = setInterval(() => {
-      void this.scanAndAttach();
+      void this.scanAndAttach().catch((error) => {
+        console.warn('Unable to refresh CDP targets', error);
+      });
     }, 2000);
     this.pollTimer.unref();
 
@@ -434,8 +439,14 @@ export class AntigravityOrbitDaemon {
   }
 
   private async scanAndAttach(): Promise<void> {
-    if (this.scanningInFlight || this.selfUninstalling) return;
-    this.scanningInFlight = true;
+    if (this.selfUninstalling) return;
+    // A reconnect can arrive through IPC while the startup scan is still
+    // connecting to the page. Return the result of that scan to both callers.
+    this.scanningInFlight ??= this.scanTargets();
+    return this.scanningInFlight;
+  }
+
+  private async scanTargets(): Promise<void> {
     try {
       if (await this.checkAndHandleAppUninstalled()) {
         return;
@@ -485,9 +496,9 @@ export class AntigravityOrbitDaemon {
               this.configStore.get(),
             );
             attachedNew = true;
-          } catch (err) {
+          } catch {
             client.close();
-            throw err;
+            // A window may disappear or reload mid-attach. Keep scanning others.
           }
         }
         const activeWp = this.wallpaperGateway.getActiveUrl();
@@ -508,7 +519,7 @@ export class AntigravityOrbitDaemon {
         this.broadcastStatusIfChanged();
       }
     } finally {
-      this.scanningInFlight = false;
+      this.scanningInFlight = null;
     }
   }
 
