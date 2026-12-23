@@ -7,9 +7,10 @@ const origin = 'https://127.0.0.1:9390';
 
 function probe(window) {
   return probeSshRemoteContext({
-    async send(method, { expression }) {
+    async send(method, { expression, awaitPromise }) {
       assert.equal(method, 'Runtime.evaluate');
-      return { result: { value: runInNewContext(expression, { window, location: { origin } }) } };
+      const value = runInNewContext(expression, { window, location: { origin } });
+      return { result: { value: awaitPromise ? await value : value } };
     },
   });
 }
@@ -28,4 +29,31 @@ it('recognizes a non-empty SSH host or authority on either bridge', async () => 
   ]) {
     assert.deepEqual(await probe(window), { isRemoteSsh: true, host: 'dev-gpu', origin });
   }
+});
+
+it('reads the active host from the async SSH bridge and ignores other connected hosts', async () => {
+  const sshRemote = {
+    kind: 'ssh',
+    getState: async () => ({ currentHost: ' dev-gpu ', connectedHosts: ['other'] }),
+  };
+  assert.deepEqual(await probe({ sshRemote }), { isRemoteSsh: true, host: 'dev-gpu', origin });
+});
+
+it('does not infer SSH from a local bridge, an untyped state, or an unavailable current host', async () => {
+  let calls = 0;
+  const getState = async () => {
+    calls++;
+    return { currentHost: 'unrelated' };
+  };
+  for (const window of [
+    { sshRemote: { kind: 'local', getState, host: 'stale' }, __antigravitySshRemote: { host: 'stale' } },
+    { sshRemote: { kind: 'wsl', authority: 'distro', getState } },
+    { sshRemote: { getState } },
+    { sshRemote: { kind: 'ssh' } },
+    { sshRemote: { kind: 'ssh', getState: async () => ({ currentHost: ' ', connectedHosts: ['other'] }) } },
+    { sshRemote: { kind: 'ssh', getState: async () => { throw Error('offline'); } } },
+  ]) {
+    assert.deepEqual(await probe(window), { isRemoteSsh: false, host: null, origin });
+  }
+  assert.equal(calls, 0);
 });
