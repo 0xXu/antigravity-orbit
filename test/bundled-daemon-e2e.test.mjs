@@ -99,6 +99,12 @@ describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
       assert.equal(statusRes.ok, true, `daemon.status failed: ${JSON.stringify(statusRes)}`);
       assert.equal(statusRes.result.pid, child.pid);
       assert.ok(statusRes.result.activeChannels.includes('ch01-core'));
+      // The updater reports Core's version. A stale bundle repeats the update
+      // prompt even if the new desktop installer completed successfully.
+      const desktopVersion = JSON.parse(
+        fs.readFileSync(path.join(ROOT_DIR, 'packages/desktop/src-tauri/tauri.conf.json'), 'utf8'),
+      ).version;
+      assert.equal(statusRes.result.version, desktopVersion);
 
       // 2. config.patch + config.get
       const patchRes = await sendIpc(session.endpoint, session.authToken, 'config.patch', {
