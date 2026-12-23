@@ -17,7 +17,8 @@ permissions:
 jobs:
   prepare-and-core:
     name: Verify & Build Core Archive
-    runs-on: ubuntu-latest
+    # The portable archive also needs the optional Windows x64 keyring addon.
+    runs-on: windows-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
     steps:
@@ -56,6 +57,7 @@ jobs:
           mkdir -p "${STAGE}"
           cp -R packages/desktop/src-tauri/resources/core "${STAGE}/core"
           cp -R packages/desktop/src-tauri/resources/channels "${STAGE}/channels"
+          test -s "${STAGE}/core/keyring.win32-x64-msvc.node"
           cp LICENSE NOTICE README.md "${STAGE}/"
           mkdir -p dist-release
           tar -C release-core -czf "dist-release/antigravity-orbit-core-${TAG}.tar.gz" "antigravity-orbit-core-${TAG}"
