@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { runInNewContext } from 'node:vm';
 
 import {
   UsageLedger,
+  buildLiveTelemetryProbeExpression,
   buildQuotaAndHudFromProbe,
   formatResetCountdown,
   inferModelFamily,
@@ -10,6 +12,132 @@ import {
   inferQuotaStatus,
   isAntigravityMainProcess,
 } from '../packages/core/dist/main.js';
+
+async function probeRenderer(...values) {
+  const tree = values.reduceRight((child, value) => ({ memoizedProps: { value }, child }), null);
+  const result = await runInNewContext(buildLiveTelemetryProbeExpression(), {
+    document: {
+      getElementById: () => ({ __reactContainer$test: tree }),
+      querySelector: () => null,
+    },
+    location: { pathname: '/' },
+  });
+  return JSON.parse(result);
+}
+
+describe('core/telemetry: Antigravity quota providers', () => {
+  const nowMs = Date.parse('2026-12-10T12:00:00Z');
+  const ls = {
+    getUserStatus: () => ({
+      userStatus: {
+        cascadeModelConfigData: {
+          clientModelConfigs: [{ label: 'Gemini 4 Neon', quotaInfo: { remainingFraction: 0.95 } }],
+        },
+      },
+    }),
+    getCascadeTrajectory: () => ({}),
+  };
+  const groups = [
+    {
+      displayName: 'Gemini models',
+      buckets: [
+        {
+          window: '5h',
+          remaining: { case: 'remainingFraction', value: 0.95 },
+          resetTime: { seconds: BigInt(nowMs / 1000 + 3600) },
+        },
+        {
+          bucketId: 'gemini-weekly',
+          remaining: { case: 'remainingFraction', value: 0.67 },
+          resetTime: '2026-12-13T12:00:00Z',
+        },
+      ],
+    },
+    {
+      displayName: 'Claude and GPT models',
+      buckets: [
+        { displayName: '5-hour limit', remainingFraction: 0.98, resetTimeMs: nowMs + 7200000 },
+        { window: 'weekly', remainingFraction: 0.99, resetTime: { seconds: 1e30 } },
+      ],
+    },
+  ];
+
+  it('collects both windows from the usage panel service even after finding LS and AgentManager', async () => {
+    const calls = [];
+    const cloudCodeService = {
+      retrieveUserQuotaSummary: async (forceRefresh) => {
+        calls.push(forceRefresh);
+        return { response: { groups, unrelated: 'never export' } };
+      },
+    };
+    const probe = await probeRenderer(ls, { peek() {}, getAgentStates() {} }, { core: { cloudCodeService } });
+    assert.deepEqual(calls, [false]);
+    assert.equal(JSON.stringify(probe).includes('never export'), false);
+    const { hud, accountQuota } = buildQuotaAndHudFromProbe(probe, { environment: 'local', nowMs });
+    assert.deepEqual(hud.quotas.map((q) => [q.provider, q.window5hFraction, q.weeklyFraction]), [
+      ['gemini', 0.95, 0.67],
+      ['claude', 0.98, 0.99],
+    ]);
+    assert.equal(hud.quotas[0].window5hResetText, '1h 0m');
+    assert.equal(hud.quotas[0].weeklyResetText, '3d 0h');
+    assert.equal(hud.quotas[1].window5hResetText, '2h 0m');
+    assert.equal(hud.quotas[1].weeklyResetText, null);
+    assert.equal(accountQuota.models[0].effectiveRemainingFraction, 0.67);
+  });
+
+  it('falls through empty or unavailable responses to the wrapped GetUserQuotaSummary reply', async () => {
+    const cloudCodeService = { retrieveUserQuotaSummary: async () => { throw Error('unavailable'); } };
+    const probe = await probeRenderer(
+      {
+        ...ls,
+        retrieveUserQuotaSummary: () => ({ response: { groups: [null, { buckets: [null, {}] }] } }),
+        getUserQuotaSummary: () => ({ summary: { response: { groups } } }),
+      },
+      { core: { cloudCodeService } },
+    );
+    assert.equal(probe.quotaGroups.length, 2);
+    assert.equal(probe.modelConfigs[0].remainingFraction, 0.95);
+  });
+
+  it('keeps exhausted windows at zero and leaves non-fractional amounts unknown on the legacy LS path', async () => {
+    const probe = await probeRenderer({
+      ...ls,
+      retrieveUserQuotaSummary: () => ({
+        groups: [{
+          displayName: 'Third-party models',
+          buckets: [
+            { window: '5h', remaining: { case: 'remainingFraction', value: 0 } },
+            { window: 'weekly', remaining: { case: 'remainingAmount', value: 100n } },
+          ],
+        }],
+      }),
+    });
+    const { hud } = buildQuotaAndHudFromProbe(probe, { environment: 'local', nowMs });
+    assert.equal(hud.quotas[0].provider, 'claude');
+    assert.equal(hud.quotas[0].window5hFraction, 0);
+    assert.equal(hud.quotas[0].weeklyFraction, null);
+    assert.equal(hud.quotas[0].status, 'low');
+  });
+
+  it('uses only recent, successful, unscoped usage data when live reads fail', async () => {
+    const probeWithCache = (entry) => probeRenderer(ls, {
+      store: { getState: () => ({ modelQuotaApi: { queries: { all: entry } } }) },
+    });
+    const entry = { status: 'fulfilled', fulfilledTimeStamp: Date.now(), data: { groups } };
+    assert.equal((await probeWithCache(entry)).quotaGroups.length, 2);
+    for (const stale of [
+      { ...entry, status: 'rejected' },
+      { ...entry, fulfilledTimeStamp: 1 },
+      { ...entry, data: { groups, readFailed: true } },
+      undefined,
+    ]) {
+      const probe = await probeWithCache(stale);
+      const { hud } = buildQuotaAndHudFromProbe(probe, { environment: 'local', nowMs });
+      assert.equal(hud.quotas, undefined);
+      assert.equal(probe.modelConfigs.length, 1);
+    }
+  });
+});
 
 describe('core/telemetry: collector normalization and UsageLedger ingestion', () => {
   it('formats reset countdowns and infers quota status & model families accurately', () => {
