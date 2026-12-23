@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 
 import {
@@ -94,9 +95,52 @@ describe('core/ledger/pricing: model folding and tiered cost calculation', () =>
     );
     assert.deepEqual(result, { costUsd: 0, cacheSavedUsd: 0, matchedModel: null });
   });
+
+  it('prices Claude 5.5 and Gemini Hydrogen including cached and thinking tokens', () => {
+    const tokens = {
+      inputUncached: 1_000_000, cacheRead: 1_000_000, cacheWrite: 1_000_000,
+      outputThinking: 100_000, outputReply: 900_000,
+    };
+    for (const [model, costUsd, cacheSavedUsd] of [
+      ['claude-opus-5-5', 29.2, 3.8],
+      ['claude-sonnet-5-5', 14.6, 1.9],
+      ['gemini-4-hydrogen', 10.575, 1.425],
+    ]) {
+      const cost = calculateUsageCost(model + '-high', tokens, 250_000, undefined, Date.UTC(2026, 11, 10));
+      assert.deepEqual(cost, { matchedModel: model, costUsd, cacheSavedUsd });
+    }
+    assert.equal(calculateUsageCost('gemini-4-hydrogen', tokens, 100, undefined, Date.UTC(2027, 0, 12)).costUsd, 10.95);
+  });
 });
 
 describe('core/ledger/store: UsageLedger', () => {
+  it('recalculates historical zeroes for summaries without rewriting the original ledger', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-usage-history-'));
+    const file = path.join(dir, 'ledger.sqlite');
+    const ledger = new UsageLedger(file);
+    for (const rawModel of ['claude-opus-5-5-high', 'gemini-4-hydrogen', 'unknown']) {
+      ledger.record({
+        trajectoryId: 't', executionId: rawModel, accountEmail: 'a@example.com', environment: 'local',
+        rawModel, timestampMs: Date.UTC(2026, 11, 10), contextTokens: 2000, durationMs: 10,
+        tokens: { inputUncached: 1000, cacheRead: 1000, cacheWrite: 0, outputThinking: 0, outputReply: 0 },
+      });
+    }
+    const db = new DatabaseSync(file);
+    t.after(() => {
+      db.close();
+      ledger.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    db.exec("UPDATE usage_events SET cost_usd = CASE WHEN raw_model = 'gemini-4-hydrogen' THEN 1 ELSE 0 END, cache_saved_usd = 0");
+    const summary = ledger.summarize();
+    assert.equal(summary.totalRequests, 3);
+    assert.equal(summary.estimatedCostUsd, 1.0042);
+    assert.equal(summary.cacheSavedUsd, 0.0038);
+    assert.equal(summary.heatmap[0].costUsd, 1.0042);
+    assert.equal(summary.models.find(m => m.model === 'claude-opus-5-5').estimatedCostUsd, 0.0042);
+    assert.equal(db.prepare('SELECT sum(cost_usd) AS total FROM usage_events').get().total, 1);
+  });
+
   it('deduplicates BTW fork-clones and supports orthogonal environment, account, time, and folding filters', () => {
     const ledger = new UsageLedger(':memory:');
     try {
