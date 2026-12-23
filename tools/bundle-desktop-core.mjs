@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
@@ -31,6 +32,17 @@ if (!fs.existsSync(path.join(channelsSrcDir, 'manifest.json'))) {
 }
 
 fs.cpSync(channelsSrcDir, channelsOutDir, { recursive: true });
+
+// Native modules cannot be inlined by esbuild. Tauri includes resources/core/*.
+if (process.platform === 'win32' && process.arch === 'x64') {
+  const require = createRequire(path.join(rootDir, 'packages/core/package.json'));
+  const addon = require.resolve('@napi-rs/keyring-win32-x64-msvc');
+  fs.copyFileSync(addon, path.join(path.dirname(coreOutFile), path.basename(addon)));
+  fs.copyFileSync(
+    path.join(__dirname, 'licenses/keyring-node.MIT.txt'),
+    path.join(path.dirname(coreOutFile), 'keyring-node.MIT.txt'),
+  );
+}
 
 const bytes = fs.statSync(coreOutFile).size;
 console.log(

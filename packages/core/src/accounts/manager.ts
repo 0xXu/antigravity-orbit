@@ -27,6 +27,7 @@ import {
   ANTIGRAVITY_KEYCHAIN_ACCOUNT,
   ANTIGRAVITY_KEYCHAIN_SERVICE,
   MacKeychainStore,
+  WindowsKeychainStore,
   type KeychainStore,
 } from './keychain.js';
 
@@ -43,7 +44,7 @@ interface SwitchJournal {
   status: 'pending' | 'complete' | 'rolled_back';
   fromEmail: string | null;
   toEmail: string;
-  dbPreImageSha256: string;
+  dbPreImageSha256?: string;
   createdAt: string;
   previousOauthToken?: string;
   previousKeychainPayload?: string | null;
@@ -114,7 +115,7 @@ export class AccountManager {
 
   constructor(
     stateDir: string,
-    keychain: KeychainStore = new MacKeychainStore(),
+    keychain: KeychainStore = process.platform === 'win32' ? new WindowsKeychainStore() : new MacKeychainStore(),
     opts?: { homeDir?: string },
   ) {
     this.accountsDir = path.join(stateDir, 'accounts');
@@ -204,7 +205,7 @@ export class AccountManager {
   }
 
   /**
-   * Read the live Antigravity session from macOS Keychain (`gemini/antigravity`),
+   * Read the live Antigravity session from the OS credential store,
    * existing CLI credential files, and `state.vscdb`, strictly matching email
    * provenance so a stale `state.vscdb` row from a previous account can NEVER
    * contaminate the currently logged-in account.
@@ -215,8 +216,12 @@ export class AccountManager {
     liveNickname?: string | null;
     keychainPayload?: string | null;
   }): ResolvedLiveSession {
-    // 1. Decode Keychain (primary live auth store on modern macOS Antigravity)
+    // 1. Native desktop sessions can exist without the legacy VS Code database.
     const kcDecoded = decodeKeychainOAuthToken(opts.keychainPayload);
+    const liveHintEmail = opts.liveEmail?.trim().toLowerCase() || null;
+    if (kcDecoded?.email && liveHintEmail && kcDecoded.email !== liveHintEmail) {
+      throw new Error('系统凭据与当前 Antigravity 登录邮箱不一致，请等待账号同步后重试');
+    }
 
     // 2. Decode existing CLI standalone session files if present
     let cliDecoded: { token: OAuthTokenData; email: string | null } | null = null;
@@ -267,11 +272,10 @@ export class AccountManager {
         db.close();
       }
     } else if (!kcDecoded && !cliDecoded) {
-      throw new Error(`未找到 Antigravity 状态库：${opts.stateDbPath}`);
+      throw new Error('未找到可用的 Antigravity 登录凭据，请先在桌面端登录并检查系统凭据管理器');
     }
 
     // 4. Determine true live account email (Keychain > live CDP telemetry > CLI > state.vscdb)
-    const liveHintEmail = opts.liveEmail?.trim().toLowerCase() || null;
     const email = (
       kcDecoded?.email ??
       liveHintEmail ??
@@ -291,10 +295,11 @@ export class AccountManager {
     if (kcDecoded && (!kcDecoded.email || kcDecoded.email === email)) {
       candidates.push({ ...kcDecoded.token, email });
     }
-    if (cliDecoded && (!cliDecoded.email || cliDecoded.email === email)) {
+    if (cliDecoded && cliDecoded.email === email) {
       candidates.push({ ...cliDecoded.token, email });
     }
-    if (dbDecodedToken && (!dbEmail || dbEmail === email)) {
+    if (dbDecodedToken && (!dbDecodedToken.email || dbDecodedToken.email === email)
+        && (dbEmail === email || (!dbEmail && !kcDecoded && !cliDecoded))) {
       candidates.push({ ...dbDecodedToken, email });
     }
 
@@ -307,7 +312,7 @@ export class AccountManager {
     }
 
     // Preserve enterprise project_id if db matches email and winning token lacked it
-    if (bestToken && !bestToken.project_id && dbProjectId && (!dbEmail || dbEmail === email)) {
+    if (bestToken && !bestToken.project_id && dbProjectId && dbEmail === email) {
       bestToken = { ...bestToken, project_id: dbProjectId };
     }
 
@@ -344,8 +349,8 @@ export class AccountManager {
     }
 
     // Fallback for non-protobuf test fixtures / legacy raw tokens
-    if (!rawDbOauth) {
-      throw new Error('未在系统钥匙串或 state.vscdb 中找到当前账号的 OAuth 凭据');
+    if (!rawDbOauth || dbDecodedToken || (dbEmail && dbEmail !== email)) {
+      throw new Error('未在系统凭据管理器或状态库中找到与当前账号匹配的登录凭据');
     }
     return {
       email,
@@ -456,8 +461,9 @@ export class AccountManager {
   private extractBestStructuredToken(account: AccountRecordWithSecrets): OAuthTokenData | null {
     const targetEmail = account.email.trim().toLowerCase();
     const kc = decodeKeychainOAuthToken(account.keychainPayload);
-    const dbProjectId = decodeEnterpriseProjectId(account.enterprisePreferences);
     const dbStatus = decodeUserStatusFromTopicRow(account.userStatus);
+    const dbProjectId = dbStatus.email && dbStatus.email !== targetEmail
+      ? null : decodeEnterpriseProjectId(account.enterprisePreferences);
     const dbTok = decodeOAuthTokenFromTopicRow(account.oauthToken, {
       email: dbStatus.email ?? targetEmail,
       projectId: dbProjectId,
@@ -465,13 +471,9 @@ export class AccountManager {
 
     const kcMatches = kc && (!kc.email || kc.email === targetEmail) ? kc.token : null;
     const dbMatches =
-      dbTok && (!dbStatus.email || dbStatus.email === targetEmail || !kcMatches) ? dbTok : null;
+      dbTok?.email === targetEmail && (!dbStatus.email || dbStatus.email === targetEmail) ? dbTok : null;
 
     if (kcMatches && dbMatches) {
-      // If dbStatus explicitly belongs to a DIFFERENT email, trust kcMatches unconditionally!
-      if (dbStatus.email && dbStatus.email !== targetEmail) {
-        return { ...kcMatches, email: targetEmail };
-      }
       const best = shouldPreferTokenCandidate(dbMatches, kcMatches) ? kcMatches : dbMatches;
       return {
         ...best,
@@ -649,6 +651,63 @@ export class AccountManager {
     }
   }
 
+  /** Standalone 2.x has no ItemTable. Only update a recognized native session. */
+  private async switchNativeSession(
+    list: AccountRecordWithSecrets[],
+    target: AccountRecordWithSecrets,
+    previousPayload: string | null,
+    nextPayload: string | undefined,
+    simulateFailure?: boolean,
+  ): Promise<AccountSwitchResult> {
+    const previous = decodeKeychainOAuthToken(previousPayload);
+    const next = decodeKeychainOAuthToken(nextPayload);
+    if (!previousPayload || !previous || !nextPayload || next?.email !== target.email) {
+      throw new Error('无法验证桌面端登录凭据，请在 Antigravity 内登录并重新抓取账号');
+    }
+
+    const journal: SwitchJournal = {
+      id: `sw-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+      status: 'pending',
+      fromEmail: previous.email,
+      toEmail: target.email,
+      createdAt: new Date().toISOString(),
+    };
+    const persist = () => atomicWritePrivateFile(this.journalFile, JSON.stringify(journal) + '\n');
+    const write = (payload: string) => this.keychain.writePassword(
+      ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT, payload,
+    );
+    persist();
+    let written = false;
+    let indexed = false;
+    try {
+      await write(nextPayload);
+      written = true;
+      const saved = await this.keychain.readPassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT);
+      if (saved !== nextPayload) throw new Error('系统凭据写入后校验失败');
+      if (simulateFailure) throw new Error('Simulated post-mutation fault');
+      this.writeIndex(list.map((a) => a.email === target.email
+        ? { ...a, active: true, keychainPayload: nextPayload, lastUsedAt: new Date().toISOString() }
+        : { ...a, active: false }));
+      indexed = true;
+      journal.status = 'complete';
+      persist();
+    } catch (error) {
+      // Keep the journal pending if the restore itself fails.
+      if (written) await write(previousPayload);
+      if (indexed) this.writeIndex(list);
+      journal.status = 'rolled_back';
+      persist();
+      throw error;
+    }
+    return {
+      switchedTo: target.email,
+      previousEmail: previous.email,
+      journalId: journal.id,
+      rolledBack: false,
+      keychainSynced: true,
+    };
+  }
+
   switchAccount(
     targetEmail: string,
     opts: {
@@ -706,9 +765,14 @@ export class AccountManager {
       ? encodeKeychainOAuthPayload(target.email, resolvedToken)
       : target.keychainPayload;
 
-    const previousKeychainPayload = await this.keychain
-      .readPassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT)
-      .catch(() => null);
+    const previousKeychainPayload = await this.keychain.readPassword(
+      ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT,
+    );
+    if (!fs.existsSync(opts.stateDbPath)) {
+      return this.switchNativeSession(
+        list, target, previousKeychainPayload, nextKeychainPayload, opts.simulateFailureAfterMutate,
+      );
+    }
 
     // Snapshot any existing standalone CLI credential files before mutating
     const cliPaths =

@@ -1,5 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
+import { WINDOWS_CRED_MAX_BYTES } from './codec.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -75,5 +77,39 @@ export class MacKeychainStore implements KeychainStore {
     } catch {
       // Ignore missing entry
     }
+  }
+}
+
+interface WindowsEntry {
+  getSecret(): Promise<number[] | null>;
+  setSecret(bytes: Uint8Array): Promise<void>;
+  deleteCredential(): Promise<boolean>;
+}
+
+/** Compatible with go-keyring's named UTF-8 entry in Windows Credential Manager. */
+export class WindowsKeychainStore implements KeychainStore {
+  private entry(service: string, account: string): WindowsEntry {
+    const require = createRequire(import.meta.url);
+    const { AsyncEntry } = require(
+      import.meta.url.endsWith('/daemon.mjs')
+        ? './keyring.win32-x64-msvc.node'
+        : '@napi-rs/keyring-win32-x64-msvc',
+    );
+    return AsyncEntry.withTarget(`${service}:${account}`, service, account);
+  }
+
+  async readPassword(service: string, account: string): Promise<string | null> {
+    const bytes = await this.entry(service, account).getSecret();
+    return bytes === null ? null : Buffer.from(bytes).toString('utf8');
+  }
+
+  async writePassword(service: string, account: string, password: string): Promise<void> {
+    const bytes = Buffer.from(password, 'utf8');
+    if (bytes.length > WINDOWS_CRED_MAX_BYTES) throw new Error('登录凭据超出 Windows 凭据管理器的大小限制');
+    await this.entry(service, account).setSecret(bytes);
+  }
+
+  async deletePassword(service: string, account: string): Promise<void> {
+    await this.entry(service, account).deleteCredential();
   }
 }
