@@ -16,10 +16,12 @@ export const ISOLATED_WORLD_NAME = 'ANTIGRAVITY_ORBIT_ISOLATED_V1';
 
 // CDP runs new-document scripts before even document.documentElement exists.
 // The kernel and channels need a body for their observers and mount points.
+// Mount at 'interactive', when reconciliation can run, even if deferred scripts
+// are still delaying DOMContentLoaded.
 function onDocumentReady(source: string, origin: string): string {
   return `if (window === window.top && location.origin === ${JSON.stringify(origin)} && !location.pathname.startsWith('/devtools/')) {
     const mount = () => {\n${source}\n};
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount, { once: true });
+    if (document.readyState === 'loading') document.addEventListener('readystatechange', mount, { once: true });
     else mount();
   }`;
 }
@@ -267,7 +269,7 @@ export class CdpOrchestrator {
           await target.client.send('Runtime.evaluate', {
             contextId,
             expression: `document.readyState === 'loading'
-              ? new Promise(resolve => document.addEventListener('DOMContentLoaded', () => resolve(), { once: true }))
+              ? new Promise(resolve => document.addEventListener('readystatechange', () => resolve(), { once: true }))
               : undefined`,
             awaitPromise: true,
           });

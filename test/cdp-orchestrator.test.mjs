@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 
 import { DEFAULT_CONFIG, normalizeConfig } from '../packages/shared/dist/index.js';
 import {
@@ -122,6 +123,41 @@ describe('core/cdp: discovery and loopback validation', () => {
 });
 
 describe('core/cdp: CdpOrchestrator lifecycle and security guards', () => {
+  it('mounts the kernel before replaying config on either side of the interactive transition', async () => {
+    const orchestrator = new CdpOrchestrator({
+      readChannelCode: (id) => id === 'ch01-core' ? {
+        code: 'window.__antigravityOrbit = { applyConfig(cfg) { this.theme = cfg.theme; } };',
+        codeHash: 'kernel',
+      } : null,
+    }, {});
+    function page(readyState) {
+      const window = {};
+      window.top = window;
+      return { window, document: Object.assign(new EventTarget(), { readyState }), location: new URL('http://localhost/') };
+    }
+    let context = page('complete');
+    const client = new MockCdpClient(({ expression }) => runInNewContext(expression, context));
+    await orchestrator.attachTarget(
+      { id: 'page', title: 'Antigravity', url: context.location.href }, client, DEFAULT_CONFIG,
+    );
+    const source = client.calls.find((c) => c.method === 'Page.addScriptToEvaluateOnNewDocument').params.source;
+    for (const id of [43, 44]) {
+      context = page('loading');
+      client.emit('event', 'Runtime.executionContextsCleared', {});
+      client.emit('event', 'Runtime.executionContextCreated', {
+        context: { id, name: ISOLATED_WORLD_NAME, auxData: { frameId: 'main-frame-1' } },
+      });
+      runInNewContext(source, context);
+      assert.equal(context.window.__antigravityOrbit, undefined);
+      // The CDP readiness check can arrive before or after parsing completes.
+      if (id === 44) await new Promise((resolve) => setImmediate(resolve));
+      context.document.readyState = 'interactive';
+      context.document.dispatchEvent(new Event('readystatechange'));
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(context.window.__antigravityOrbit?.theme, DEFAULT_CONFIG.theme);
+    }
+  });
+
   it('restores only the top-frame isolated world after a reload, including updates made during navigation', async () => {
     const patches = [];
     const orchestrator = new CdpOrchestrator(new DiskChannelLoader(CHANNELS_DIR), {
