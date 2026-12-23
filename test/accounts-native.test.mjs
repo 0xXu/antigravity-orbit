@@ -65,6 +65,15 @@ it('rolls back the active session and index on a native-only switch failure', as
 it('rejects mismatched sessions and refuses to overwrite an unreadable native store', async (t) => {
   const { manager, store, options } = setup(t);
   await assert.rejects(manager.captureCurrentAccountAsync({ ...options, liveEmail: bob }), /不一致/);
+  await assert.rejects(manager.harvestOutgoingAccountAsync({
+    ...options, targetEmail: bob, liveEmail: bob,
+  }), /不一致/);
+  await assert.rejects(manager.switchAccountAsync(bob, options), /重新抓取/);
+  assert.equal(core.decodeKeychainOAuthToken(store.value).email, alice);
+  assert.equal(await manager.harvestOutgoingAccountAsync({ ...options, targetEmail: bob, liveEmail: alice }), true);
+  store.value = session('new@example.com');
+  await assert.rejects(manager.switchAccountAsync(bob, options), /重新抓取/);
+  assert.equal(core.decodeKeychainOAuthToken(store.value).email, 'new@example.com');
   store.value = 'unrecognized';
   await assert.rejects(manager.switchAccountAsync(bob, options), /凭据/);
   assert.equal(store.value, 'unrecognized');

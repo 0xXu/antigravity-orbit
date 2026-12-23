@@ -39,6 +39,8 @@ const KEY_ONBOARDING = 'antigravityOnboarding';
 const KEY_LEGACY_OAUTH = 'antigravity.oauthToken';
 const KEY_LEGACY_USER_STATUS = 'antigravity.userStatus';
 
+class SessionMismatchError extends Error {}
+
 interface SwitchJournal {
   id: string;
   status: 'pending' | 'complete' | 'rolled_back';
@@ -220,12 +222,14 @@ export class AccountManager {
     const kcDecoded = decodeKeychainOAuthToken(opts.keychainPayload);
     const liveHintEmail = opts.liveEmail?.trim().toLowerCase() || null;
     if (kcDecoded?.email && liveHintEmail && kcDecoded.email !== liveHintEmail) {
-      throw new Error('系统凭据与当前 Antigravity 登录邮箱不一致，请等待账号同步后重试');
+      throw new SessionMismatchError('系统凭据与当前 Antigravity 登录邮箱不一致，请等待账号同步后重试');
     }
 
-    // 2. Decode existing CLI standalone session files if present
+    // 2. A standalone desktop session must not be replaced with a newer CLI
+    // login for the same email. They can have different refresh tokens.
+    const hasStateDb = fs.existsSync(opts.stateDbPath);
     let cliDecoded: { token: OAuthTokenData; email: string | null } | null = null;
-    if (!process.env.NODE_TEST_CONTEXT || this.homeDir) {
+    if ((hasStateDb || !kcDecoded) && (!process.env.NODE_TEST_CONTEXT || this.homeDir)) {
       for (const p of getExistingCliCredentialPaths(this.homeDir)) {
         try {
           const parsed = parseOAuthJson(fs.readFileSync(p, 'utf8'));
@@ -248,7 +252,7 @@ export class AccountManager {
     let dbProjectId: string | null = null;
     let dbDecodedToken: OAuthTokenData | null = null;
 
-    if (fs.existsSync(opts.stateDbPath)) {
+    if (hasStateDb) {
       const db = new DatabaseSync(opts.stateDbPath, { readOnly: true });
       try {
         const readKey = (key: string): string | undefined => {
@@ -404,13 +408,19 @@ export class AccountManager {
     liveNickname?: string | null;
   }): Promise<boolean> {
     const targetNorm = opts.targetEmail.trim().toLowerCase();
-    const keychainPayload = await this.keychain
-      .readPassword(ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT)
-      .catch(() => null);
+    const keychainPayload = await this.keychain.readPassword(
+      ANTIGRAVITY_KEYCHAIN_SERVICE, ANTIGRAVITY_KEYCHAIN_ACCOUNT,
+    );
+    const nativeOnly = !fs.existsSync(opts.stateDbPath);
+    if (nativeOnly && !decodeKeychainOAuthToken(keychainPayload)) {
+      throw new Error('未找到可验证的系统登录凭据，请先在 Antigravity 桌面端登录');
+    }
     let live: ResolvedLiveSession;
     try {
       live = this.readLiveSession({ ...opts, keychainPayload });
-    } catch {
+    } catch (err) {
+      // Never close the host or overwrite a session we could not preserve.
+      if (nativeOnly || err instanceof SessionMismatchError) throw err;
       return false;
     }
     if (!live.email || live.email === targetNorm) {
@@ -664,11 +674,18 @@ export class AccountManager {
     if (!previousPayload || !previous || !nextPayload || next?.email !== target.email) {
       throw new Error('无法验证桌面端登录凭据，请在 Antigravity 内登录并重新抓取账号');
     }
+    const outgoing = list.find((a) =>
+      (!previous.email || a.email === previous.email) &&
+      decodeKeychainOAuthToken(a.keychainPayload)?.token.refresh_token === previous.token.refresh_token,
+    );
+    if (!outgoing) {
+      throw new Error('当前登录凭据已变化，请重新抓取当前账号后再切换');
+    }
 
     const journal: SwitchJournal = {
       id: `sw-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
       status: 'pending',
-      fromEmail: previous.email,
+      fromEmail: outgoing.email,
       toEmail: target.email,
       createdAt: new Date().toISOString(),
     };
@@ -701,7 +718,7 @@ export class AccountManager {
     }
     return {
       switchedTo: target.email,
-      previousEmail: previous.email,
+      previousEmail: outgoing.email,
       journalId: journal.id,
       rolledBack: false,
       keychainSynced: true,

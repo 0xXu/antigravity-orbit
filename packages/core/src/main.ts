@@ -571,16 +571,12 @@ export class AntigravityOrbitDaemon {
     try {
       // Safe harvest of outgoing account's freshest Keychain/state.vscdb before switching
       if (!process.env.NODE_TEST_CONTEXT) {
-        try {
-          await this.accounts.harvestOutgoingAccountAsync({
-            stateDbPath,
-            targetEmail,
-            liveEmail: this.liveUserEmail,
-            liveNickname: this.liveUserName,
-          });
-        } catch {
-          // Outgoing account may not be logged in; proceed cleanly
-        }
+        await this.accounts.harvestOutgoingAccountAsync({
+          stateDbPath,
+          targetEmail,
+          liveEmail: this.liveUserEmail,
+          liveNickname: this.liveUserName,
+        });
       }
 
       const hostStatus = await detectAntigravityHostStatus(this.cdpPort);
@@ -593,7 +589,7 @@ export class AntigravityOrbitDaemon {
         await this.orchestrator.ejectAll();
         const exited = await gracefulQuitAntigravity(8000);
         if (!exited) {
-          throw new Error('Antigravity 未在 8 秒内退出，请手动 Cmd+Q 后重试切换');
+          throw new Error('Antigravity 未在 8 秒内退出，请手动退出后重试切换');
         }
         // Let SQLite WAL flush completely before mutating state.vscdb
         await new Promise((r) => setTimeout(r, 350));
