@@ -21,13 +21,14 @@ export async function probeSshRemoteContext(
     returnByValue: true,
     expression: `(() => {
       try {
-        const remote = window.sshRemote || window.__antigravitySshRemote;
-        if (remote && typeof remote === 'object') {
-          return {
-            isRemoteSsh: true,
-            host: typeof remote.host === 'string' ? remote.host : (typeof remote.authority === 'string' ? remote.authority : null),
-            origin: location.origin || null,
-          };
+        // Local 2.x windows can also expose the SSH bridge.
+        for (const remote of [window.sshRemote, window.__antigravitySshRemote]) {
+          if (!remote || typeof remote !== 'object') continue;
+          for (const value of [remote.host, remote.authority]) {
+            if (typeof value === 'string' && value.trim()) {
+              return { isRemoteSsh: true, host: value.trim(), origin: location.origin || null };
+            }
+          }
         }
         return { isRemoteSsh: false, host: null, origin: location.origin || null };
       } catch {
@@ -37,9 +38,10 @@ export async function probeSshRemoteContext(
   });
 
   const val = res.result?.value;
+  const host = val?.isRemoteSsh && typeof val.host === 'string' ? val.host.trim() : '';
   return {
-    isRemoteSsh: Boolean(val?.isRemoteSsh),
-    host: val?.host ?? null,
+    isRemoteSsh: Boolean(host),
+    host: host || null,
     origin: val?.origin ?? null,
   };
 }
