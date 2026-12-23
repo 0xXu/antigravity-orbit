@@ -39,7 +39,7 @@ WebGL2 Optics Engine · 4 Light/Dark Palettes · Hybrid HUD & Dual-Period Quota 
 - **WebGL2 Optics Engine & 4 Light/Dark Palettes**: Features pointer-reactive horizon character ripple matrices, click shockwaves, optical glass rim highlights, streaming ink fade, and automatic **0fps blur sleep**. Ships with 4 curated light/dark palettes and 3 visual budget presets (`full-optics` / `focus` / `silent-eco`) where disabled channels load **strictly 0 bytes**.
 - **Unified SQLite Usage Ledger & Dual-Period Quota Fusion**: Built on Node.js native `node:sqlite` (WAL mode) with unified Local + Remote SSH tracking, automatic BTW fork-prefix deduplication, `>200K` tiered context pricing, 5h / weekly quota fusion, and standby account recommendation scoring.
 - **11-Channel On-Demand Microkernel**: Hybrid HUD, non-invasive UI localization (with automatic host yield), workbench enhancements (long code folding / outline rail / right-click `/btw` / streaming ink fade / effort slider), dual-mode thought translation, Omni HTTP 206 streaming inspector, safe inline Git Diff, Chat focus mode, local static/animated wallpaper renderer, and quick IDE settings.
-- **4-Phase Atomic Account Switching & Reversible Maintenance**: Enforces host-stopped verification before switching, writes WAL logs, commits atomically inside SQLite `BEGIN IMMEDIATE` transactions with automatic rollback and credential scrubbing on delete. Cache cleanup tracks `(dev, ino)` manifests for lossless undo without ever overwriting newly generated files, plus lossless archival of cold subagent SQLite triplets (`.db` / `-wal` / `-shm`).
+- **Account switching and reversible maintenance**. Orbit checks that Antigravity has stopped. Standalone desktop sessions use Windows x64 Credential Manager or macOS Keychain with read-back verification. When a legacy database exists, Orbit also updates it in a SQLite transaction. Cache restores preserve newly generated files.
 - **Lightweight & Cleanly Reversible**: Every channel runs inside an Isolated World with millisecond hot-sync configuration and one-click `cdp.ejectAll` full teardown.
 
 ---
@@ -148,7 +148,7 @@ git clone https://github.com/0xXu/antigravity-orbit.git
 cd antigravity-orbit
 
 npm install
-npm run verify      # Full typecheck + 48 unit tests + desktop web build
+npm run verify      # Full typecheck + automated tests + desktop web build
 npm run start:core  # Launch the Node.js Core daemon
 ```
 

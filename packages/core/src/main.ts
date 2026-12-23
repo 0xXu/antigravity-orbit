@@ -49,7 +49,7 @@ import {
   probeTargetLiveTelemetry,
 } from './telemetry/collector.js';
 
-const APP_VERSION = '0.1.8';
+const APP_VERSION = '0.1.9';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -92,7 +92,7 @@ export class AntigravityOrbitDaemon {
   private cdpPort: number | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private telemetryTimer: NodeJS.Timeout | null = null;
-  private scanningInFlight = false;
+  private scanningInFlight: Promise<void> | null = null;
   private telemetryInFlight = false;
   private autoAttachPaused = false;
   private installedLocation: InstalledDaemonLocation = resolveInstalledDaemonLocation();
@@ -153,7 +153,9 @@ export class AntigravityOrbitDaemon {
 
     this.configStore.on('changed', (nextConfig) => {
       this.ipc.broadcast({ type: 'event', event: 'config.changed', payload: nextConfig });
-      void this.reconcileWithSideEffects(nextConfig);
+      void this.reconcileWithSideEffects(nextConfig).catch((error) => {
+        console.warn('Unable to sync configuration to CDP targets', error);
+      });
     });
   }
 
@@ -204,9 +206,6 @@ export class AntigravityOrbitDaemon {
         // Ignore invalid wallpaper path
       }
     }
-    if (this.latestHud) {
-      await this.orchestrator.pushHudSnapshot(this.latestHud);
-    }
   }
 
   private async pollLiveTelemetry(): Promise<void> {
@@ -224,13 +223,23 @@ export class AntigravityOrbitDaemon {
 
       const now = Date.now();
       for (const target of targets) {
+        const { contextId } = target;
+        if (contextId === null) continue;
         const prevSync = this.lastTrajectorySyncByTarget.get(target.id);
         const needTrajInitially =
           !prevSync || prevSync.activity !== 'idle' || now - prevSync.syncedAt >= 30_000;
 
-        let probe = await probeTargetLiveTelemetry(target.client, {
-          includeTrajectory: needTrajInitially,
-        });
+        // A reload can keep the target id while changing its remote session.
+        const [ssh, initialProbe] = await Promise.all([
+          probeSshRemoteContext(target.client).catch(() => null),
+          probeTargetLiveTelemetry(target.client, { includeTrajectory: needTrajInitially }),
+        ]);
+        if (contextId !== target.contextId) continue;
+        if (ssh) {
+          target.isRemoteSsh = ssh.isRemoteSsh;
+          target.sshHost = ssh.host ?? undefined;
+        }
+        let probe = initialProbe;
         if (
           probe &&
           !needTrajInitially &&
@@ -239,7 +248,7 @@ export class AntigravityOrbitDaemon {
           probe =
             (await probeTargetLiveTelemetry(target.client, { includeTrajectory: true })) ?? probe;
         }
-        if (!probe) continue;
+        if (!probe || contextId !== target.contextId) continue;
 
         if (!probe.trajectorySkipped) {
           this.lastTrajectorySyncByTarget.set(target.id, {
@@ -261,19 +270,21 @@ export class AntigravityOrbitDaemon {
           environment: target.isRemoteSsh ? 'ssh' : 'local',
           sshHost: target.sshHost,
           ledger: this.ledger,
-          previousHud: this.latestHud,
+          previousHud: target.latestHud,
         });
 
         if (accountQuota) {
           freshQuotas.push(accountQuota);
         }
         this.latestHud = hud;
-        await this.orchestrator.pushHudSnapshot(hud);
+        await this.orchestrator.pushHudSnapshot(hud, target);
       }
 
       if (freshQuotas.length > 0) {
         this.quotaSnapshots = freshQuotas;
       }
+    } catch (error) {
+      console.warn('Unable to refresh live telemetry', error);
     } finally {
       this.telemetryInFlight = false;
     }
@@ -319,7 +330,9 @@ export class AntigravityOrbitDaemon {
       spawnAntigravityWithCdp(this.configStore.get().proxy);
     }
     this.pollTimer = setInterval(() => {
-      void this.scanAndAttach();
+      void this.scanAndAttach().catch((error) => {
+        console.warn('Unable to refresh CDP targets', error);
+      });
     }, 2000);
     this.pollTimer.unref();
 
@@ -425,7 +438,7 @@ export class AntigravityOrbitDaemon {
       cdpConnected: status.cdpConnected,
       cdpPort: status.cdpPort,
       bareHostDetected: status.bareHostDetected,
-      targets: status.targets.map((t) => [t.id, t.url, t.activeChannels.join(',')]),
+      targets: status.targets.map((t) => [t.id, t.url, t.isRemoteSsh, t.activeChannels.join(',')]),
       activeChannels: status.activeChannels,
     });
     if (sig === this.lastBroadcastStatusSig) return;
@@ -434,8 +447,14 @@ export class AntigravityOrbitDaemon {
   }
 
   private async scanAndAttach(): Promise<void> {
-    if (this.scanningInFlight || this.selfUninstalling) return;
-    this.scanningInFlight = true;
+    if (this.selfUninstalling) return;
+    // A reconnect can arrive through IPC while the startup scan is still
+    // connecting to the page. Return the result of that scan to both callers.
+    this.scanningInFlight ??= this.scanTargets();
+    return this.scanningInFlight;
+  }
+
+  private async scanTargets(): Promise<void> {
     try {
       if (await this.checkAndHandleAppUninstalled()) {
         return;
@@ -468,26 +487,19 @@ export class AntigravityOrbitDaemon {
           const client = new CdpClient(page.webSocketDebuggerUrl);
           try {
             await client.connect();
-            const sshCtx = await probeSshRemoteContext(client).catch(() => ({
-              isRemoteSsh: false,
-              host: null,
-              origin: null,
-            }));
             await this.orchestrator.attachTarget(
               {
                 id: page.id,
                 title: page.title,
                 url: page.url,
-                isRemoteSsh: sshCtx.isRemoteSsh,
-                sshHost: sshCtx.host ?? undefined,
               },
               client,
               this.configStore.get(),
             );
             attachedNew = true;
-          } catch (err) {
+          } catch {
             client.close();
-            throw err;
+            // A window may disappear or reload mid-attach. Keep scanning others.
           }
         }
         const activeWp = this.wallpaperGateway.getActiveUrl();
@@ -508,7 +520,7 @@ export class AntigravityOrbitDaemon {
         this.broadcastStatusIfChanged();
       }
     } finally {
-      this.scanningInFlight = false;
+      this.scanningInFlight = null;
     }
   }
 
@@ -560,16 +572,12 @@ export class AntigravityOrbitDaemon {
     try {
       // Safe harvest of outgoing account's freshest Keychain/state.vscdb before switching
       if (!process.env.NODE_TEST_CONTEXT) {
-        try {
-          await this.accounts.harvestOutgoingAccountAsync({
-            stateDbPath,
-            targetEmail,
-            liveEmail: this.liveUserEmail,
-            liveNickname: this.liveUserName,
-          });
-        } catch {
-          // Outgoing account may not be logged in; proceed cleanly
-        }
+        await this.accounts.harvestOutgoingAccountAsync({
+          stateDbPath,
+          targetEmail,
+          liveEmail: this.liveUserEmail,
+          liveNickname: this.liveUserName,
+        });
       }
 
       const hostStatus = await detectAntigravityHostStatus(this.cdpPort);
@@ -582,7 +590,7 @@ export class AntigravityOrbitDaemon {
         await this.orchestrator.ejectAll();
         const exited = await gracefulQuitAntigravity(8000);
         if (!exited) {
-          throw new Error('Antigravity 未在 8 秒内退出，请手动 Cmd+Q 后重试切换');
+          throw new Error('Antigravity 未在 8 秒内退出，请手动退出后重试切换');
         }
         // Let SQLite WAL flush completely before mutating state.vscdb
         await new Promise((r) => setTimeout(r, 350));

@@ -13,6 +13,42 @@ export function foldModelFamily(rawModel: string): string {
 }
 
 export const DEFAULT_PRICING_CATALOG: readonly ModelPricingEntry[] = [
+  // Standard global API estimates. Cache writes use the 5-minute price on Claude.
+  // https://platform.claude.com/docs/en/about-claude/pricing
+  {
+    baseModel: 'claude-opus-5-5',
+    effectiveFrom: '2026-09-22',
+    tiers: [{
+      upToTokens: null, inputPerMillion: 4, cacheReadPerMillion: 0.20,
+      cacheWritePerMillion: 5, outputPerMillion: 20,
+    }],
+  },
+  {
+    baseModel: 'claude-sonnet-5-5',
+    effectiveFrom: '2026-09-28',
+    tiers: [{
+      upToTokens: null, inputPerMillion: 2, cacheReadPerMillion: 0.10,
+      cacheWritePerMillion: 2.5, outputPerMillion: 10,
+    }],
+  },
+  // https://cloud.google.com/model-garden/pricing
+  // Until the separate cache-write price takes effect, count writes as input.
+  {
+    baseModel: 'gemini-4-hydrogen',
+    effectiveFrom: '2026-11-12',
+    tiers: [{
+      upToTokens: null, inputPerMillion: 1.5, cacheReadPerMillion: 0.075,
+      cacheWritePerMillion: 1.5, outputPerMillion: 7.5,
+    }],
+  },
+  {
+    baseModel: 'gemini-4-hydrogen',
+    effectiveFrom: '2027-01-12',
+    tiers: [{
+      upToTokens: null, inputPerMillion: 1.5, cacheReadPerMillion: 0.075,
+      cacheWritePerMillion: 1.875, outputPerMillion: 7.5,
+    }],
+  },
   {
     baseModel: 'gemini-4-neon',
     effectiveFrom: '2026-06-01',
@@ -147,9 +183,21 @@ export function calculateUsageCost(
   tokens: TokenUsageTuple,
   contextTokens: number,
   catalog: readonly ModelPricingEntry[] = DEFAULT_PRICING_CATALOG,
+  timestampMs = Date.now(),
 ): CostBreakdown {
-  const folded = foldModelFamily(rawModel);
-  const entry = catalog.find((item) => folded === item.baseModel || folded.startsWith(`${item.baseModel}-`));
+  const folded = foldModelFamily(rawModel).replace(/[ _]+/g, '-').replace(/^(claude-(?:opus|sonnet)-5)\.5\b/, '$1-5');
+  // Use the earliest known estimate for records predating the catalog.
+  let entry: ModelPricingEntry | undefined;
+  for (const item of catalog) {
+    if (folded !== item.baseModel && !folded.startsWith(`${item.baseModel}-`)) continue;
+    if (!entry || item.baseModel.length > entry.baseModel.length) {
+      entry = item;
+    } else if (item.baseModel === entry.baseModel) {
+      const current = Date.parse(entry.effectiveFrom);
+      const next = Date.parse(item.effectiveFrom);
+      if (current > timestampMs ? next < current : next > current && next <= timestampMs) entry = item;
+    }
+  }
   if (!entry) {
     return { costUsd: 0, cacheSavedUsd: 0, matchedModel: null };
   }

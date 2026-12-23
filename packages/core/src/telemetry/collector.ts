@@ -98,7 +98,7 @@ export function inferQuotaStatus(frac: number | null): HudProviderQuota['status'
 }
 
 const QUOTA_ARGON_RE = /argon|wtu/i;
-const QUOTA_CLAUDE_RE = /claude|anthropic|sonnet|opus|haiku|gpt|openai/i;
+const QUOTA_CLAUDE_RE = /claude|anthropic|sonnet|opus|haiku|gpt|openai|third[- ]party models/i;
 const QUOTA_GEMINI_RE = /gemini|google|neon|carbon|hydrogen|pro|flash/i;
 
 function matchQuotaFamilyText(text: string, descriptionFallback = false): string {
@@ -136,9 +136,8 @@ export function inferQuotaGroupFamily(group: RawRendererQuotaGroup | string): st
     group.name || '',
     group.label || '',
     group.displayName || '',
-    ...windowIds,
   ].join(' ');
-  const explicit = matchQuotaFamilyText(primary, false);
+  const explicit = matchQuotaFamilyText(primary) || matchQuotaFamilyText(windowIds.join(' '));
   if (explicit) return explicit;
   if (group.description) {
     const fallback = matchQuotaFamilyText(group.description, true);
@@ -163,13 +162,13 @@ export function buildLiveTelemetryProbeExpression(
       if (typeof v === 'number' || typeof v === 'bigint') {
         const n = Number(v);
         if (!Number.isFinite(n) || n <= 0) return null;
-        return new Date(n > 1e11 ? n : n * 1000).toISOString();
+        return new Date(n > 1e11 ? n : n * 1000).toJSON();
       }
       if (typeof v === 'object' && v.seconds !== undefined) {
         const sec = Number(v.seconds);
         const nanos = Number(v.nanos || 0);
         if (!Number.isFinite(sec) || sec <= 0) return null;
-        return new Date(sec * 1000 + Math.floor(nanos / 1e6)).toISOString();
+        return new Date(sec * 1000 + Math.floor(nanos / 1e6)).toJSON();
       }
       return null;
     };
@@ -199,6 +198,8 @@ export function buildLiveTelemetryProbeExpression(
     const seen = new Set();
     let ls = null;
     let agentMgr = null;
+    let quotaService = null;
+    let quotaStore = null;
     let visited = 0;
     while (q.length && visited < 4000) {
       const f = q.shift();
@@ -209,7 +210,11 @@ export function buildLiveTelemetryProbeExpression(
       if (v && typeof v === 'object') {
         if (!ls && typeof v.getUserStatus === 'function' && typeof v.getCascadeTrajectory === 'function') ls = v;
         if (!agentMgr && typeof v.peek === 'function' && typeof v.getAgentStates === 'function') agentMgr = v;
-        if (ls && agentMgr) break;
+        if (!quotaService && typeof v.core?.cloudCodeService?.retrieveUserQuotaSummary === 'function') {
+          quotaService = v.core.cloudCodeService;
+        }
+        if (!quotaStore && typeof v.store?.getState === 'function') quotaStore = v.store;
+        if (ls && agentMgr && quotaService && quotaStore) break;
       }
       if (f.child) q.push(f.child);
       if (f.sibling) q.push(f.sibling);
@@ -294,14 +299,34 @@ export function buildLiveTelemetryProbeExpression(
           }
         }
       } catch {}
+    }
 
+    // The usage panel's cloud service takes a forceRefresh boolean. Raw language
+    // server methods instead take a protobuf request and may wrap the response.
+    const quotaReaders = [];
+    if (quotaService) quotaReaders.push(() => quotaService.retrieveUserQuotaSummary(false));
+    if (typeof ls?.retrieveUserQuotaSummary === 'function') quotaReaders.push(() => ls.retrieveUserQuotaSummary({}));
+    if (typeof ls?.getUserQuotaSummary === 'function') quotaReaders.push(() => ls.getUserQuotaSummary({}));
+    if (quotaStore) quotaReaders.push(() => {
+      const entry = quotaStore.getState()?.modelQuotaApi?.queries?.all;
+      const age = Date.now() - entry?.fulfilledTimeStamp;
+      if (entry?.status === 'fulfilled' && !entry.data?.readFailed && age >= 0 && age <= 30000) return entry.data;
+    });
+
+    for (const readQuota of quotaReaders) {
       try {
-        const qs = await ls.retrieveUserQuotaSummary({});
-        const rootQ = (qs && qs.response) || qs || {};
-        const groups = Array.isArray(rootQ.groups) ? rootQ.groups : [];
+        const reply = await readQuota();
+        const summary = reply?.summary ?? reply;
+        const response = summary?.response ?? summary;
+        const groups = response?.groups ?? response?.quotaSummary?.groups;
+        if (!Array.isArray(groups)) continue;
+        const normalized = [];
         for (const g of groups) {
+          if (!Array.isArray(g?.buckets)) continue;
           const buckets = [];
-          for (const b of (Array.isArray(g.buckets) ? g.buckets : [])) {
+          for (const b of g.buckets) {
+            if (!b || typeof b !== 'object') continue;
+            if (!b.window && !b.displayName && !b.bucketId && !b.id) continue;
             let rem = null;
             if (typeof b.remainingFraction === 'number') rem = b.remainingFraction;
             else if (b.remaining && b.remaining.case === 'remainingFraction' && typeof b.remaining.value === 'number') {
@@ -310,14 +335,15 @@ export function buildLiveTelemetryProbeExpression(
               rem = b.remaining.remainingFraction;
             }
             buckets.push({
-              id: typeof b.id === 'string' ? b.id : '',
+              id: typeof b.bucketId === 'string' ? b.bucketId : typeof b.id === 'string' ? b.id : '',
               displayName: String(b.displayName || ''),
               window: String(b.window || ''),
               remainingFraction: rem,
-              resetIso: tsIso(b.resetTime),
+              resetIso: tsIso(b.resetTime ?? b.resetTimeMs),
             });
           }
-          out.quotaGroups.push({
+          if (!buckets.length) continue;
+          normalized.push({
             id: typeof g.id === 'string' ? g.id : '',
             groupId: typeof g.groupId === 'string' ? g.groupId : '',
             name: typeof g.name === 'string' ? g.name : '',
@@ -327,8 +353,16 @@ export function buildLiveTelemetryProbeExpression(
             buckets,
           });
         }
-      } catch {}
+        if (normalized.length) {
+          out.quotaGroups = normalized;
+          break;
+        }
+      } catch {
+        // A missing endpoint must not prevent the next reader or usage collection.
+      }
+    }
 
+    if (ls) {
       if (out.activeCid && ${includeTrajectory ? 'true' : 'false'}) {
         try {
           const trajRes = await ls.getCascadeTrajectory({ cascadeId: out.activeCid });
@@ -447,8 +481,9 @@ export function buildQuotaAndHudFromProbe(
     let wkReset: string | null = null;
 
     for (const b of g.buckets ?? []) {
-      const winLower = `${b.window || ''} ${b.displayName || ''}`.toLowerCase();
-      const kind = winLower.includes('week') ? 'weekly' : winLower.includes('5h') || winLower.includes('five hour') ? '5h' : 'pool';
+      const windowName = `${b.window || ''} ${b.displayName || ''} ${b.id || ''}`;
+      const kind = /week|\b7d\b/i.test(windowName) ? 'weekly'
+        : /(?:^|[^0-9])(?:5|five)[\s_-]*h/i.test(windowName) ? '5h' : 'pool';
       const frac = typeof b.remainingFraction === 'number' && Number.isFinite(b.remainingFraction)
         ? Math.min(1, Math.max(0, b.remainingFraction))
         : null;

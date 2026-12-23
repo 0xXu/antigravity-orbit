@@ -14,6 +14,8 @@ interface LedgerRow {
   raw_model: string;
   folded_model: string;
   environment: string;
+  timestamp_ms: number;
+  context_tokens: number;
   input_uncached: number;
   cache_read: number;
   cache_write: number;
@@ -88,6 +90,8 @@ export class UsageLedger {
       input.rawModel,
       input.tokens,
       input.contextTokens,
+      undefined,
+      input.timestampMs,
     );
     const dayKey = new Date(input.timestampMs).toISOString().slice(0, 10);
 
@@ -153,7 +157,7 @@ export class UsageLedger {
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = this.db
       .prepare(
-        `SELECT raw_model, folded_model, environment,
+        `SELECT raw_model, folded_model, environment, timestamp_ms, context_tokens,
                 input_uncached, cache_read, cache_write, output_thinking, output_reply,
                 cost_usd, cache_saved_usd, day_key
          FROM usage_events ${whereSql}`,
@@ -186,6 +190,19 @@ export class UsageLedger {
     let sshTokens = 0;
 
     for (const row of rows) {
+      // Earlier daemons persisted zero when a model was missing from the catalog.
+      // Reprice only those rows in the query result, leaving the original ledger intact.
+      if (row.cost_usd === 0 && row.cache_saved_usd === 0) {
+        const estimate = calculateUsageCost(row.raw_model, {
+          inputUncached: row.input_uncached,
+          cacheRead: row.cache_read,
+          cacheWrite: row.cache_write,
+          outputThinking: row.output_thinking,
+          outputReply: row.output_reply,
+        }, row.context_tokens, undefined, row.timestamp_ms);
+        row.cost_usd = estimate.costUsd;
+        row.cache_saved_usd = estimate.cacheSavedUsd;
+      }
       const outTokens = row.output_thinking + row.output_reply;
       const rowTotal = row.input_uncached + row.cache_read + row.cache_write + outTokens;
 

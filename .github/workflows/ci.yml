@@ -34,8 +34,16 @@ jobs:
         run: npm run verify
 
   tauri-check:
-    name: Tauri Rust Check (macOS)
-    runs-on: macos-latest
+    name: Tauri Rust Check (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS
+            os: macos-latest
+          - platform: Windows
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -60,5 +68,17 @@ jobs:
       - name: Build desktop frontend and resources
         run: npm run build:all && npm run build:desktop:resources
 
+      - name: Run Windows Core and named pipe regressions
+        if: runner.os == 'Windows'
+        run: npm run test:only
+
+      - name: Generate Windows application icon
+        if: runner.os == 'Windows'
+        working-directory: packages/desktop
+        shell: bash
+        run: |
+          cp src-tauri/icons/icon.png "${RUNNER_TEMP}/orbit-icon.png"
+          npx --yes @tauri-apps/cli@2 icon "${RUNNER_TEMP}/orbit-icon.png" --output src-tauri/icons
+
       - name: Run Rust unit tests
-        run: cargo test --manifest-path packages/desktop/src-tauri/Cargo.toml
+        run: cargo test --locked --manifest-path packages/desktop/src-tauri/Cargo.toml

@@ -624,7 +624,7 @@ export function App() {
           </div>
           <div>
             <div className="brand-title">Antigravity Orbit</div>
-            <div className="brand-ver">v{status?.version ?? '0.1.8'}</div>
+            <div className="brand-ver">v{status?.version ?? '0.1.9'}</div>
           </div>
         </div>
 
@@ -898,9 +898,9 @@ export function App() {
           <section className="card">
             <div className="row between" style={{ marginBottom: 14 }}>
               <div>
-                <div className="card-title">多账号安全管理（四阶段 WAL 原子切号）</div>
+                <div className="card-title">多账号管理</div>
                 <div className="card-sub">
-                  自动安全退出 Antigravity → 原子写入统一状态库与系统钥匙串 → 自动带参重启生效（异常自动回滚）
+                  切换前自动退出 Antigravity，更新本机登录凭据后重新启动。旧版状态库存在时会同步更新。
                 </div>
               </div>
               <button className="btn primary" onClick={() => void handleCaptureCurrentAccount()}>
@@ -909,7 +909,7 @@ export function App() {
             </div>
             {accounts.length === 0 ? (
               <p className="muted">
-                暂无已保存账号。点击右上角即可直接从本机 Antigravity 的 state.vscdb 安全捕获当前账号。
+                请先在本机 Antigravity 登录，再点击右上角的「一键抓取当前登录账号」。
               </p>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -948,8 +948,8 @@ export function App() {
                                 );
                                 setActionNotice(
                                   res?.restarted
-                                    ? `已原子切换至 ${a.email}${res.keychainSynced ? '（已同步钥匙串）' : ''}，正在自动重启并重连 Antigravity...`
-                                    : `已原子切换至 ${a.email}${res?.keychainSynced ? '（已同步钥匙串）' : ''}，请启动 Antigravity 生效`,
+                                    ? `已切换至 ${a.email}${res.keychainSynced ? '（已同步系统凭据）' : ''}，正在自动重启并重连 Antigravity...`
+                                    : `已切换至 ${a.email}${res?.keychainSynced ? '（已同步系统凭据）' : ''}，请启动 Antigravity 生效`,
                                 );
                                 await refresh();
                                 setTimeout(() => void refresh(), 2500);

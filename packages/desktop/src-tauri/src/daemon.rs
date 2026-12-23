@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 
 const EXPECTED_DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+const DAEMON_START_TIMEOUT_MS: u64 = 5_000;
 
 #[derive(Default)]
 pub struct DaemonManager {
@@ -35,29 +36,68 @@ fn current_uid() -> Option<String> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-fn wait_for_expected_daemon_version(expected_version: &str, timeout_ms: u64) -> bool {
+fn daemon_status() -> Result<Value, String> {
+    ipc::send_ipc_call("daemon.status", json!({}))
+}
+
+fn wait_for_expected_daemon_version(
+    timeout_ms: u64,
+    mut child: Option<&mut Child>,
+    mut status: impl FnMut() -> Result<Value, String>,
+) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    while Instant::now() < deadline {
-        if let Ok(status) = ipc::send_ipc_call("daemon.status", json!({})) {
-            let (ver, _) = extract_daemon_version_and_pid(&status);
-            if ver == Some(expected_version) {
-                return true;
+    loop {
+        let last_error = match status() {
+            Ok(reply) => {
+                let (version, _) = extract_daemon_version_and_pid(&reply);
+                if version == Some(EXPECTED_DAEMON_VERSION) {
+                    return Ok(());
+                }
+                format!(
+                    "Core 版本不匹配，预期 {EXPECTED_DAEMON_VERSION}，实际 {}",
+                    version.unwrap_or("未知")
+                )
+            }
+            Err(err) => err,
+        };
+        if let Some(child) = child.as_deref_mut() {
+            if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
+                return Err(format!("Core 守护进程在 IPC 就绪前退出（{exit}）"));
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("等待 Core 守护进程 IPC 就绪超时：{last_error}"));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
     }
-    false
+}
+
+// Node's entrypoint resolver can interpret a verbatim drive path as a directory.
+// Convert only drive and network paths, never arbitrary device namespaces.
+#[cfg(any(windows, test))]
+fn windows_node_path(path: PathBuf) -> PathBuf {
+    let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
+        return path;
+    };
+    if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+        return PathBuf::from(rest);
+    }
+    if let Some(unc) = rest.strip_prefix(r"UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    path
 }
 
 fn wait_for_ipc_down(timeout_ms: u64) -> bool {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     while Instant::now() < deadline {
-        if ipc::send_ipc_call("daemon.status", json!({})).is_err() {
+        if daemon_status().is_err() {
             return true;
         }
         std::thread::sleep(Duration::from_millis(80));
     }
-    ipc::send_ipc_call("daemon.status", json!({})).is_err()
+    daemon_status().is_err()
 }
 
 fn terminate_pid(pid: u32) {
@@ -100,7 +140,7 @@ impl DaemonManager {
             .lock()
             .map_err(|_| "Daemon ensure lock poisoned".to_string())?;
 
-        if let Ok(status) = ipc::send_ipc_call("daemon.status", json!({})) {
+        if let Ok(status) = daemon_status() {
             let (running_version, running_pid) = extract_daemon_version_and_pid(&status);
             if running_version == Some(EXPECTED_DAEMON_VERSION) {
                 return Ok("already-running".to_string());
@@ -120,7 +160,7 @@ impl DaemonManager {
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
                             .status();
-                        if wait_for_expected_daemon_version(EXPECTED_DAEMON_VERSION, 1_500) {
+                        if wait_for_expected_daemon_version(1_500, None, daemon_status).is_ok() {
                             return Ok("restarted-launchd".to_string());
                         }
                     }
@@ -143,9 +183,16 @@ impl DaemonManager {
             .map_err(|_| "Daemon lock poisoned".to_string())?;
 
         if let Some(child) = guard.as_mut() {
-            if matches!(child.try_wait(), Ok(None)) {
-                return Ok("starting".to_string());
+            let ready = wait_for_expected_daemon_version(
+                DAEMON_START_TIMEOUT_MS,
+                Some(child),
+                daemon_status,
+            );
+            if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                ready?;
+                return Ok("already-running".to_string());
             }
+            // The previous child may have exited while we were reconnecting.
             *guard = None;
         }
 
@@ -156,6 +203,12 @@ impl DaemonManager {
         let (script_path, channels_dir) = resolve_daemon_paths(app).ok_or_else(|| {
             "未找到内置 Core 守护进程脚本（daemon.mjs）。".to_string()
         })?;
+
+        #[cfg(windows)]
+        let (script_path, channels_dir) = (
+            windows_node_path(script_path),
+            channels_dir.map(windows_node_path),
+        );
 
         let mut cmd = Command::new(&node_bin);
         cmd.arg(&script_path)
@@ -178,6 +231,9 @@ impl DaemonManager {
             .spawn()
             .map_err(|e| format!("启动 Core 守护进程失败 ({}): {e}", node_bin.display()))?;
         *guard = Some(child);
+        // spawn() only creates the process. The next IPC call must be able to
+        // use the new session file and pipe immediately when we return.
+        wait_for_expected_daemon_version(DAEMON_START_TIMEOUT_MS, guard.as_mut(), daemon_status)?;
         Ok("spawned".to_string())
     }
 
@@ -308,15 +364,10 @@ fn collect_semver_node_bins(dir: &Path, prefix: Option<&str>, out: &mut Vec<Path
 
 fn resolve_daemon_paths(app: &AppHandle) -> Option<(PathBuf, Option<PathBuf>)> {
     if let Ok(res_dir) = app.path().resource_dir() {
-        let candidates = [
-            (
-                res_dir.join("resources/core/daemon.mjs"),
-                res_dir.join("resources/channels"),
-            ),
-            (res_dir.join("core/daemon.mjs"), res_dir.join("channels")),
-        ];
-        for (script, channels) in candidates {
+        for base in [res_dir.join("resources"), res_dir] {
+            let script = base.join("core").join("daemon.mjs");
             if script.is_file() {
+                let channels = base.join("channels");
                 let ch = channels.is_dir().then_some(channels);
                 return Some((script, ch));
             }
@@ -352,6 +403,62 @@ fn check_workspace_paths(root: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expected_daemon_version_matches_installer() {
+        let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["version"], EXPECTED_DAEMON_VERSION);
+    }
+
+    #[test]
+    fn node_paths_handle_windows_drive_and_network_prefixes() {
+        for (raw, expected) in [
+            (
+                r"\\?\C:\用户\Antigravity Orbit\core\daemon.mjs",
+                r"C:\用户\Antigravity Orbit\core\daemon.mjs",
+            ),
+            (r"\\?\UNC\server\share\channels", r"\\server\share\channels"),
+            (r"C:\Orbit\daemon.mjs", r"C:\Orbit\daemon.mjs"),
+            (r"\\?\Volume{abc}\file", r"\\?\Volume{abc}\file"),
+            (r"\\.\pipe\orbit", r"\\.\pipe\orbit"),
+        ] {
+            assert_eq!(windows_node_path(raw.into()), Path::new(expected));
+        }
+    }
+
+    #[test]
+    fn waits_for_ipc_and_the_new_daemon_version_before_returning() {
+        let mut attempts = 0;
+        let ready = wait_for_expected_daemon_version(2_000, None, || {
+            attempts += 1;
+            match attempts {
+                1 => Err("Named Pipe connect failed (os error 2)".into()),
+                2 => Ok(json!({ "version": "0.1.6" })),
+                _ => Ok(json!({ "version": EXPECTED_DAEMON_VERSION })),
+            }
+        });
+        assert_eq!(ready, Ok(()));
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn ipc_timeout_includes_the_last_error() {
+        let err = wait_for_expected_daemon_version(0, None, || Err("pipe unavailable".into()))
+            .unwrap_err();
+        assert!(err.contains("pipe unavailable"));
+    }
+
+    #[test]
+    fn reports_an_early_exit_before_ipc_is_ready() {
+        let mut child = Command::new(resolve_node_binary().unwrap())
+            .args(["-e", "process.exit(42)"])
+            .spawn()
+            .unwrap();
+        let exit = child.wait().unwrap();
+        let err = wait_for_expected_daemon_version(0, Some(&mut child), || Err("offline".into()))
+            .unwrap_err();
+        assert!(err.contains(&exit.to_string()), "{err}");
+    }
 
     #[test]
     fn finds_node_binary_on_host() {

@@ -18,18 +18,31 @@ export async function probeSshRemoteContext(
     result?: { value?: { isRemoteSsh?: boolean; host?: string | null; origin?: string | null } };
   }>('Runtime.evaluate', {
     ...(typeof contextId === 'number' ? { contextId } : {}),
+    awaitPromise: true,
     returnByValue: true,
-    expression: `(() => {
+    expression: `(async () => {
       try {
-        const remote = window.sshRemote || window.__antigravitySshRemote;
-        if (remote && typeof remote === 'object') {
-          return {
-            isRemoteSsh: true,
-            host: typeof remote.host === 'string' ? remote.host : (typeof remote.authority === 'string' ? remote.authority : null),
-            origin: location.origin || null,
-          };
+        const origin = location.origin || null;
+        for (const remote of [window.sshRemote, window.__antigravitySshRemote]) {
+          if (!remote || typeof remote !== 'object') continue;
+          // The 2.x local bridge can list other SSH sessions. Only an SSH
+          // window's currentHost identifies the target being inspected.
+          if (remote.kind !== undefined && remote.kind !== 'ssh') break;
+          let currentHost;
+          if (remote.kind === 'ssh' && typeof remote.getState === 'function') {
+            try {
+              currentHost = (await remote.getState())?.currentHost;
+            } catch {
+              // Older bridges may still expose host or authority directly.
+            }
+          }
+          for (const value of [currentHost, remote.host, remote.authority]) {
+            if (typeof value === 'string' && value.trim()) {
+              return { isRemoteSsh: true, host: value.trim(), origin };
+            }
+          }
         }
-        return { isRemoteSsh: false, host: null, origin: location.origin || null };
+        return { isRemoteSsh: false, host: null, origin };
       } catch {
         return { isRemoteSsh: false, host: null, origin: null };
       }
@@ -37,9 +50,10 @@ export async function probeSshRemoteContext(
   });
 
   const val = res.result?.value;
+  const host = val?.isRemoteSsh && typeof val.host === 'string' ? val.host.trim() : '';
   return {
-    isRemoteSsh: Boolean(val?.isRemoteSsh),
-    host: val?.host ?? null,
+    isRemoteSsh: Boolean(host),
+    host: host || null,
     origin: val?.origin ?? null,
   };
 }

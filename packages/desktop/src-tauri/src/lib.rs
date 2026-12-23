@@ -14,8 +14,10 @@ fn ipc_call(method: String, params: Option<Value>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn ensure_daemon(app: AppHandle) -> Result<String, String> {
-    app.state::<DaemonManager>().ensure_started(&app)
+async fn ensure_daemon(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<DaemonManager>().ensure_started(&app))
+        .await
+        .map_err(|e| format!("启动 Core 守护进程失败：{e}"))?
 }
 
 #[tauri::command]
@@ -41,7 +43,7 @@ pub fn run() {
         .manage(DaemonManager::default())
         .invoke_handler(tauri::generate_handler![ipc_call, ensure_daemon, quit_for_update])
         .setup(move |app| {
-            let _ = app.state::<DaemonManager>().ensure_started(app.handle());
+            tauri::async_runtime::spawn(ensure_daemon(app.handle().clone()));
 
             if start_hidden {
                 if let Some(window) = app.get_webview_window("main") {
@@ -79,8 +81,12 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_main_window(app),
                     "launch_ag" => {
-                        let _ = app.state::<DaemonManager>().ensure_started(app);
-                        let _ = ipc::send_ipc_call("antigravity.launch", json!({}));
+                        let app = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            if app.state::<DaemonManager>().ensure_started(&app).is_ok() {
+                                let _ = ipc::send_ipc_call("antigravity.launch", json!({}));
+                            }
+                        });
                     }
                     "quit" => {
                         app.state::<DaemonManager>().stop();

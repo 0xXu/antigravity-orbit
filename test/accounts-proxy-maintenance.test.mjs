@@ -191,7 +191,7 @@ describe('core/accounts: AccountManager', () => {
     }
   });
 
-  it('synthesizes go-keyring-base64 Keychain payload from legacy Protobuf oauthToken and prevents cross-account contamination', async () => {
+  it('synthesizes the platform keyring payload from legacy Protobuf oauthToken and prevents cross-account contamination', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antigravity-orbit-codec-'));
     const nowSec = Math.floor(Date.now() / 1000);
     const aliceToken = {
@@ -264,14 +264,14 @@ describe('core/accounts: AccountManager', () => {
       assert.equal(listedBefore.find((a) => a.email === 'alice@gmail.com')?.active, true);
       assert.equal(listedBefore.find((a) => a.email === 'bob@gmail.com')?.active, false);
 
-      // 4. Switching to legacy Bob ALWAYS synthesizes and writes go-keyring-base64 Keychain payload!
+      // 4. Windows stores raw UTF-8, whereas macOS stores go-keyring-base64.
       const res = await mgr.switchAccountAsync('bob@gmail.com', {
         stateDbPath: dbPath,
         isHostRunning: false,
       });
       assert.equal(res.keychainSynced, true);
       const writtenKc = store.get('gemini:antigravity');
-      assert.ok(writtenKc?.startsWith('go-keyring-base64:'));
+      assert.ok(writtenKc?.startsWith(process.platform === 'win32' ? '{' : 'go-keyring-base64:'));
       const decodedKc = decodeKeychainOAuthToken(writtenKc);
       assert.equal(decodedKc?.email, 'bob@gmail.com');
       assert.equal(decodedKc?.token.refresh_token, '1//bob-refresh');
