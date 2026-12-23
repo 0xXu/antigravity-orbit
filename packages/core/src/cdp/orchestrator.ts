@@ -80,8 +80,8 @@ export interface AttachedTarget {
   readonly id: string;
   readonly title: string;
   readonly url: string;
-  readonly isRemoteSsh: boolean;
-  readonly sshHost?: string;
+  isRemoteSsh: boolean;
+  sshHost?: string;
   readonly client: CdpClientLike;
   contextId: number | null;
   latestHud?: HudMetricsSnapshot;

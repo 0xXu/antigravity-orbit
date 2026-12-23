@@ -229,9 +229,17 @@ export class AntigravityOrbitDaemon {
         const needTrajInitially =
           !prevSync || prevSync.activity !== 'idle' || now - prevSync.syncedAt >= 30_000;
 
-        let probe = await probeTargetLiveTelemetry(target.client, {
-          includeTrajectory: needTrajInitially,
-        });
+        // A reload can keep the target id while changing its remote session.
+        const [ssh, initialProbe] = await Promise.all([
+          probeSshRemoteContext(target.client).catch(() => null),
+          probeTargetLiveTelemetry(target.client, { includeTrajectory: needTrajInitially }),
+        ]);
+        if (contextId !== target.contextId) continue;
+        if (ssh) {
+          target.isRemoteSsh = ssh.isRemoteSsh;
+          target.sshHost = ssh.host ?? undefined;
+        }
+        let probe = initialProbe;
         if (
           probe &&
           !needTrajInitially &&
@@ -430,7 +438,7 @@ export class AntigravityOrbitDaemon {
       cdpConnected: status.cdpConnected,
       cdpPort: status.cdpPort,
       bareHostDetected: status.bareHostDetected,
-      targets: status.targets.map((t) => [t.id, t.url, t.activeChannels.join(',')]),
+      targets: status.targets.map((t) => [t.id, t.url, t.isRemoteSsh, t.activeChannels.join(',')]),
       activeChannels: status.activeChannels,
     });
     if (sig === this.lastBroadcastStatusSig) return;
@@ -479,18 +487,11 @@ export class AntigravityOrbitDaemon {
           const client = new CdpClient(page.webSocketDebuggerUrl);
           try {
             await client.connect();
-            const sshCtx = await probeSshRemoteContext(client).catch(() => ({
-              isRemoteSsh: false,
-              host: null,
-              origin: null,
-            }));
             await this.orchestrator.attachTarget(
               {
                 id: page.id,
                 title: page.title,
                 url: page.url,
-                isRemoteSsh: sshCtx.isRemoteSsh,
-                sshHost: sshCtx.host ?? undefined,
               },
               client,
               this.configStore.get(),

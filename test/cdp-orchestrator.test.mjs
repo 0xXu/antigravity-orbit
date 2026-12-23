@@ -55,31 +55,38 @@ class MockCdpClient extends EventEmitter {
   }
 }
 
+function isolatedDaemon(t) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-cdp-'));
+  const previousStateDir = process.env.ANTIGRAVITY_ORBIT_STATE_DIR;
+  process.env.ANTIGRAVITY_ORBIT_STATE_DIR = tmpDir;
+  let daemon;
+  t.after(async () => {
+    await daemon?.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  try {
+    daemon = new AntigravityOrbitDaemon();
+    return daemon;
+  } finally {
+    if (previousStateDir === undefined) delete process.env.ANTIGRAVITY_ORBIT_STATE_DIR;
+    else process.env.ANTIGRAVITY_ORBIT_STATE_DIR = previousStateDir;
+  }
+}
+
 describe('core/cdp: discovery and loopback validation', () => {
   it('waits for an in-flight startup scan before answering a manual reconnect', async (t) => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-cdp-'));
-    const previousStateDir = process.env.ANTIGRAVITY_ORBIT_STATE_DIR;
-    process.env.ANTIGRAVITY_ORBIT_STATE_DIR = tmpDir;
-    let daemon;
-    try {
-      daemon = new AntigravityOrbitDaemon();
-      const scan = Promise.withResolvers();
-      const discovery = t.mock.method(daemon, 'checkAndHandleAppUninstalled', () => scan.promise);
-      const startup = daemon.scanAndAttach();
-      let answered = false;
-      const reconnect = daemon.handleIpcRequest('cdp.reconnect').then(() => { answered = true; });
-      await new Promise((resolve) => setImmediate(resolve));
-      assert.equal(answered, false);
-      assert.equal(discovery.mock.callCount(), 1);
-      scan.resolve(true);
-      await Promise.all([startup, reconnect]);
-      assert.equal(answered, true);
-    } finally {
-      if (previousStateDir === undefined) delete process.env.ANTIGRAVITY_ORBIT_STATE_DIR;
-      else process.env.ANTIGRAVITY_ORBIT_STATE_DIR = previousStateDir;
-      await daemon?.stop();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    const daemon = isolatedDaemon(t);
+    const scan = Promise.withResolvers();
+    const discovery = t.mock.method(daemon, 'checkAndHandleAppUninstalled', () => scan.promise);
+    const startup = daemon.scanAndAttach();
+    let answered = false;
+    const reconnect = daemon.handleIpcRequest('cdp.reconnect').then(() => { answered = true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(answered, false);
+    assert.equal(discovery.mock.callCount(), 1);
+    scan.resolve(true);
+    await Promise.all([startup, reconnect]);
+    assert.equal(answered, true);
   });
 
   it('accepts loopback ws:// URLs and rejects non-loopback, non-ws, or credentialed URLs', () => {
@@ -535,6 +542,32 @@ describe('core/cdp: CdpOrchestrator lifecycle and security guards', () => {
 });
 
 describe('core/ssh: remote context probing and window RPC', () => {
+  it('updates the same target, its HUD and quota when moving between local and SSH', async (t) => {
+    const daemon = isolatedDaemon(t);
+    let host = 'gpu';
+    const client = new MockCdpClient(({ expression }) => {
+      if (expression.includes('window.sshRemote')) {
+        return { result: { value: { host, isRemoteSsh: !!host } } };
+      }
+      if (expression.includes('getUserStatus')) {
+        return { result: { value: JSON.stringify({
+          email: 'test@example.com', activity: 'idle', generatorUsages: [], modelConfigs: [], quotaGroups: [],
+        }) } };
+      }
+      return {};
+    });
+    const target = await daemon.orchestrator.attachTarget(
+      { id: 'one', title: 'Antigravity', url: 'http://localhost/' }, client, DEFAULT_CONFIG,
+    );
+    for (const current of ['gpu', null]) {
+      host = current;
+      await daemon.pollLiveTelemetry();
+      assert.equal(daemon.getStatus().targets[0].isRemoteSsh, !!current);
+      assert.equal(target.latestHud.sshHost, current ?? undefined);
+      assert.equal((await daemon.handleIpcRequest('quota.summary'))[0].environment, current ? 'ssh' : 'local');
+    }
+  });
+
   it('detects remote SSH context and invokes same-origin relative RPC endpoints', async () => {
     const mock = new MockCdpClient((params) => {
       const expr = String(params.expression);
