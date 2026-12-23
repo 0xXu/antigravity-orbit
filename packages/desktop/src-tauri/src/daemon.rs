@@ -364,15 +364,10 @@ fn collect_semver_node_bins(dir: &Path, prefix: Option<&str>, out: &mut Vec<Path
 
 fn resolve_daemon_paths(app: &AppHandle) -> Option<(PathBuf, Option<PathBuf>)> {
     if let Ok(res_dir) = app.path().resource_dir() {
-        let candidates = [
-            (
-                res_dir.join("resources/core/daemon.mjs"),
-                res_dir.join("resources/channels"),
-            ),
-            (res_dir.join("core/daemon.mjs"), res_dir.join("channels")),
-        ];
-        for (script, channels) in candidates {
+        for base in [res_dir.join("resources"), res_dir] {
+            let script = base.join("core").join("daemon.mjs");
             if script.is_file() {
+                let channels = base.join("channels");
                 let ch = channels.is_dir().then_some(channels);
                 return Some((script, ch));
             }
