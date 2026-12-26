@@ -69,7 +69,7 @@ WebGL2 光学渲染引擎 · 四套深浅配色 · 混合 HUD 与双周期配额
 
 ### 3. 极速左侧内嵌 HUD · 工作台增强 · 多账号切号
 
-实时速率、缓存命中与上下文环形水位无缝嵌入输入框底部工具栏极速（Turbo）左侧，点击即展开 5h / 周度双周期配额弹层，并可一键直达独立控制台；右侧同步提供长代码块折叠、安全行内 Diff 与四阶段 WAL 原子切号。
+输入框底栏显示实时速率、缓存命中率与上下文占用。可在「外观与视觉实验室 → HUD 形态」实时切换融合条、胶囊或液柱。液面高度表示已用上下文比例，静默省电或系统开启减少动态效果时仍会静态更新。点击 HUD 可查看 5 小时和周度配额，或打开控制台。Windows 版会唤起已隐藏到托盘的窗口。
 
 <p align="center">
   <img src="docs/assets/screenshots/hud-and-workbench.webp" width="100%" alt="极速左侧内嵌 HUD、行内 Diff 与多账号管理预览" />
@@ -77,7 +77,9 @@ WebGL2 光学渲染引擎 · 四套深浅配色 · 混合 HUD 与双周期配额
 
 ### 4. Tauri 2 独立桌面控制台
 
-集成总览与双周期配额、本机 + SSH 统一 SQLite 用量账本（含 26 周编码活跃热力图）与 11 通道外观实验室，配置热同步毫秒级生效。
+「用量与账单」汇总本机和 SSH 记录，展示 26 周活跃热力图。模型族默认按 Token 总量降序排列，也可按等效费用、缓存节省或调用次数排序。进度条以当前筛选范围内该指标的最高值为 100%。
+
+等效费用为 API 估算值。Gemini 4 Carbon 和 Helium 采用 [Google Cloud 全球按需价格](https://cloud.google.com/model-garden/pricing)，未单列缓存写入价时按输入价估算。汇总时自动补算旧版的零金额记录和符合旧费率的 Carbon 记录，无需清空账本。
 
 <p align="center">
   <img src="docs/assets/screenshots/console.webp" width="100%" alt="Antigravity Orbit 独立桌面控制台预览" />
@@ -101,7 +103,7 @@ WebGL2 光学渲染引擎 · 四套深浅配色 · 混合 HUD 与双周期配额
 | 通道 ID | 职责 | 触发条件 | 体积上限 |
 | :--- | :--- | :--- | :---: |
 | `ch01-core` | 微内核底座、主题系统、WebGL2 光学、水墨流式淡入 | 常驻 | 850 KB |
-| `ch02-hud` | 混合遥测 HUD 与上下文环形画布 | `hud.enabled` | 80 KB |
+| `ch02-hud` | 遥测 HUD 与上下文环形或液柱指示器 | `hud.enabled` | 80 KB |
 | `ch03-i18n` | 界面本地化（支持自动礼让） | `i18n.enabled && language !== 'en'` | 550 KB |
 | `ch04-workbench` | 代码折叠、大纲导轨、`/btw` 菜单、滑块 | `workbench.enabled` | 80 KB |
 | `ch05-translator` | 思考过程双模转译浮层 | `translator.mode !== 'off'` | 60 KB |

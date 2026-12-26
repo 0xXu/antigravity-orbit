@@ -4,6 +4,7 @@ import type {
   VisualBudgetMode,
   VisualChannelContract,
 } from '@antigravity-orbit/shared';
+import { LiquidVialCanvas } from './vial-canvas.js';
 
 const HUD_HOST_ID = 'antigravity-orbit-hybrid-hud-host';
 const LARGE_CIRCUMFERENCE = 2 * Math.PI * 18.5; // ~116.24
@@ -88,7 +89,11 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
   private popoverOpen = false;
   private swarmOpen = false;
   private selectedProvider = 'gemini';
-  private paused = false;
+  private vial: LiquidVialCanvas | null = null;
+  private reducedMotion: MediaQueryList | null = null;
+  private hidden = false;
+  private blurred = false;
+  private eco = false;
 
   private snapshot: HudMetricsSnapshot = {
     conversationId: 'pending',
@@ -251,12 +256,9 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
           to { opacity: 1; transform: translateY(0) scale(1); }
         }
 
-        .eco-paused .orbit-track-spin,
-        .eco-paused .arc-glow-live,
-        .eco-paused .energy-shimmer,
-        .eco-paused .frontier-beam,
-        .eco-paused .eq-bar {
-          animation-play-state: paused !important;
+        .eco-paused * {
+          animation: none !important;
+          transition: none !important;
         }
 
         /* Unified 3-in-1 Compact Trigger Pill */
@@ -282,15 +284,18 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
           height: 28px;
           padding: 0 9px;
           gap: 6px;
-          border-radius: 8px;
           font-size: 12px;
           white-space: nowrap;
+        }
+        :host([data-hud-style="hybrid"]) .trigger-pill {
+          border-radius: 8px;
+        }
+        :host([data-hud-style="hybrid"]:not([data-hud-mode="floating"])) .trigger-pill {
           background: transparent;
-          border: 1px solid transparent;
+          border-color: transparent;
           box-shadow: none;
         }
-        :host([data-hud-mode="toolbar"]) .trigger-pill:hover,
-        :host([data-hud-mode="toolbar"]) .trigger-pill[aria-expanded="true"] {
+        :host([data-hud-style="hybrid"]:not([data-hud-mode="floating"])) .trigger-pill:is(:hover, [aria-expanded="true"]) {
           background: color-mix(in srgb, var(--pb-text-primary, #94a3b8) 6%, transparent);
           border-color: var(--pb-border-subtle, rgba(148, 163, 184, 0.22));
         }
@@ -302,6 +307,8 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
           gap: 6px;
         }
         .mini-ring { width: 17px; height: 17px; display: block; }
+        #ao-vial, :host([data-hud-style="vial"]) .mini-ring { display: none; }
+        :host([data-hud-style="vial"]) #ao-vial { display: block; }
 
         /* Redesigned Scheme B Popover */
         .popover {
@@ -684,6 +691,7 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
           <span class="tab-nums"><span class="muted">缓存</span> <strong id="ao-pill-cache">0.0%</strong></span>
           <span class="muted sep">·</span>
           <span class="pill-ctx tab-nums">
+            <canvas id="ao-vial" width="0" height="0" aria-hidden="true"></canvas>
             <svg class="mini-ring" viewBox="0 0 22 22">
               <defs>
                 <linearGradient id="ao-mini-grad" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -768,6 +776,11 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
 
     this.host = host;
     this.shadow = shadow;
+    this.hidden = root.hidden;
+    this.blurred = root.hasFocus?.() === false;
+    this.reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? null;
+    this.reducedMotion?.addEventListener('change', this.syncAnimationState);
+    this.setBudgetMode(window.__antigravityOrbit?.getConfig()?.visualBudget ?? 'full-optics');
     this.attachHost(target);
     this.unsubHud =
       window.__antigravityOrbit?.onHudUpdate((snap) => {
@@ -793,26 +806,31 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
   }
 
   onVisibilityChange(hidden: boolean): void {
-    this.paused = hidden;
+    this.hidden = hidden;
     this.syncAnimationState();
   }
 
   onWindowBlur(blurred: boolean): void {
-    this.paused = blurred;
+    this.blurred = blurred;
     this.syncAnimationState();
   }
 
   setBudgetMode(mode: VisualBudgetMode): void {
-    this.paused = mode === 'silent-eco';
+    // The kernel calls this on every config change, including style-only updates.
+    this.eco = mode === 'silent-eco';
+    this.host?.setAttribute('data-hud-style', window.__antigravityOrbit?.getConfig()?.hud.style ?? 'hybrid');
     this.syncAnimationState();
   }
 
   reclaimVram(): void {
-    this.paused = true;
-    this.syncAnimationState();
+    this.vial?.reclaimVram();
+    this.vial = null;
   }
 
   dispose(): void {
+    this.reclaimVram();
+    this.reducedMotion?.removeEventListener('change', this.syncAnimationState);
+    this.reducedMotion = null;
     this.unsubHud?.();
     this.unsubHud = null;
     this.anchorObserver?.disconnect();
@@ -826,14 +844,30 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
     this.shadow = null;
   }
 
-  private syncAnimationState(): void {
-    this.shadow?.getElementById('hud-root')?.classList.toggle('eco-paused', this.paused);
+  private get contextRatio(): number {
+    const { contextUsed, contextLimit } = this.snapshot;
+    return contextLimit > 0 ? Math.max(0, Math.min(1, contextUsed / contextLimit)) : 0;
   }
+
+  private readonly syncAnimationState = (): void => {
+    const paused = this.hidden || this.blurred || this.eco || !!this.reducedMotion?.matches;
+    this.shadow?.getElementById('hud-root')?.classList.toggle('eco-paused', paused);
+    if (this.hidden || this.host?.getAttribute('data-hud-style') !== 'vial') {
+      this.reclaimVram();
+      return;
+    }
+    if (!this.vial) {
+      const canvas = this.shadow?.getElementById('ao-vial') as HTMLCanvasElement | null;
+      if (!canvas) return;
+      this.vial = new LiquidVialCanvas(canvas, 17, 24);
+    }
+    this.vial.setFillRatio(this.contextRatio, !paused);
+  };
 
   private render(): void {
     if (!this.shadow) return;
     const s = this.snapshot;
-    const ratio = s.contextLimit > 0 ? Math.max(0, Math.min(1, s.contextUsed / s.contextLimit)) : 0;
+    const ratio = this.contextRatio;
     const ctxPct = Math.round(ratio * 100);
     const remPct = Math.max(0, 100 - ctxPct);
     const cachePct = (Math.max(0, Math.min(1, s.cacheHitRate)) * 100).toFixed(1);

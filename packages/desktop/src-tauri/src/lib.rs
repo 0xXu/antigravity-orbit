@@ -35,11 +35,25 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+fn starts_hidden(args: impl IntoIterator<Item = String>) -> bool {
+    args.into_iter().skip(1).any(|arg| arg == "--hidden")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let start_hidden = std::env::args().any(|arg| arg == "--hidden");
+    let start_hidden = starts_hidden(std::env::args());
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // The desktop uses short-lived IPC calls, so console.open broadcasts cannot
+    // wake a hidden window. Forward a foreground launch to the tray instance.
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
+        if !starts_hidden(args) {
+            show_main_window(app);
+        }
+    }));
+
+    let app = builder
         .manage(DaemonManager::default())
         .invoke_handler(tauri::generate_handler![ipc_call, ensure_daemon, quit_for_update])
         .setup(move |app| {
@@ -139,4 +153,16 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::starts_hidden;
+
+    #[test]
+    fn only_background_launches_should_leave_the_console_hidden() {
+        let exe = r"D:\工具 & Apps\Orbit\antigravity-orbit-desktop.exe";
+        assert!(!starts_hidden([exe.to_owned()]));
+        assert!(starts_hidden([exe.to_owned(), "--hidden".to_owned()]));
+    }
 }

@@ -5,7 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -66,6 +66,23 @@ async function waitForFile(filePath, timeoutMs = 5000) {
 }
 
 describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
+  it('locates the Windows desktop next to a relocated Tauri resources directory', {
+    skip: process.platform !== 'win32',
+  }, async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'Orbit & 测试-'));
+    try {
+      const bundle = path.join(root, 'resources', 'core', 'daemon.mjs');
+      const exe = path.join(root, 'antigravity-orbit-desktop.exe');
+      fs.mkdirSync(path.dirname(bundle), { recursive: true });
+      fs.copyFileSync(DAEMON_BUNDLE, bundle);
+      fs.writeFileSync(exe, '');
+      const { resolveWindowsDesktopExePath } = await import(pathToFileURL(bundle).href);
+      assert.equal(resolveWindowsDesktopExePath(), fs.realpathSync(exe));
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('boots daemon.mjs from Tauri resources, serves IPC methods, persists config/usage, and exits cleanly', async () => {
     assert.ok(fs.existsSync(DAEMON_BUNDLE), `Expected bundled daemon at ${DAEMON_BUNDLE}`);
     assert.ok(fs.existsSync(path.join(CHANNELS_DIR, 'manifest.json')), 'Expected bundled channels manifest');
@@ -77,6 +94,7 @@ describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
         ANTIGRAVITY_ORBIT_STATE_DIR: tmpStateDir,
         ANTIGRAVITY_ORBIT_CHANNELS_DIR: CHANNELS_DIR,
         ANTIGRAVITY_ORBIT_DISABLE_CDP: '1',
+        ANTIGRAVITY_ORBIT_NO_LAUNCH: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -105,6 +123,9 @@ describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
         fs.readFileSync(path.join(ROOT_DIR, 'packages/desktop/src-tauri/tauri.conf.json'), 'utf8'),
       ).version;
       assert.equal(statusRes.result.version, desktopVersion);
+
+      const openRes = await sendIpc(session.endpoint, session.authToken, 'console.open');
+      assert.deepEqual(openRes.result, { ok: true, page: 'overview' });
 
       // 2. config.patch + config.get
       const patchRes = await sendIpc(session.endpoint, session.authToken, 'config.patch', {

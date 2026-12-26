@@ -111,9 +111,64 @@ describe('core/ledger/pricing: model folding and tiered cost calculation', () =>
     }
     assert.equal(calculateUsageCost('gemini-4-hydrogen', tokens, 100, undefined, Date.UTC(2027, 0, 12)).costUsd, 10.95);
   });
+
+  it('prices Carbon and both Helium IDs at the rate effective when the tokens were used', () => {
+    const tokens = {
+      inputUncached: 1_000_000, cacheRead: 1_000_000, cacheWrite: 1_000_000,
+      outputThinking: 100_000, outputReply: 900_000,
+    };
+    const price = (model, date) => calculateUsageCost(model, tokens, 250_000, undefined, Date.parse(date));
+    assert.deepEqual(price('gemini-4-carbon-high', '2026-12-01'), {
+      matchedModel: 'gemini-4-carbon', costUsd: 28.2, cacheSavedUsd: 3.8,
+    });
+    assert.equal(price('Gemini 4 Carbon', '2026-11-30T23:59:59.999Z').costUsd, 14.1);
+    for (const name of ['gemini-4-helium', 'gemini-helium-xhigh', 'Gemini Helium', 'GEMINI_4_HELIUM_HIGH']) {
+      assert.deepEqual(price(name, '2027-01-11T23:59:59.999Z'), {
+        matchedModel: 'gemini-4-helium', costUsd: 10.575, cacheSavedUsd: 1.425,
+      });
+      assert.equal(price(name, '2027-01-12').costUsd, 10.95);
+    }
+    assert.equal(price('gemini-heliumx', '2026-12-24').matchedModel, null);
+  });
 });
 
 describe('core/ledger/store: UsageLedger', () => {
+  it('corrects only legacy Carbon estimates and missing Helium costs in filtered summaries', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-usage-gemini-'));
+    const file = path.join(dir, 'ledger.sqlite');
+    const ledger = new UsageLedger(file);
+    const db = new DatabaseSync(file);
+    t.after(() => {
+      db.close();
+      ledger.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    for (const rawModel of ['gemini-4-carbon-high', 'gemini-4-carbon-low', 'gemini-4-helium', 'gemini-helium']) {
+      ledger.record({
+        trajectoryId: 't', executionId: rawModel, accountEmail: 'a@example.com',
+        environment: rawModel.endsWith('low') ? 'ssh' : 'local',
+        rawModel, timestampMs: Date.UTC(2026, 11, 24), contextTokens: 20_000, durationMs: 10,
+        tokens: { inputUncached: 10_000, cacheRead: 10_000, cacheWrite: 0, outputThinking: 0, outputReply: 0 },
+      });
+    }
+    db.exec(`
+      UPDATE usage_events SET cost_usd = 0.00375, cache_saved_usd = 0.00225 WHERE raw_model = 'gemini-4-carbon-high';
+      UPDATE usage_events SET cost_usd = 1, cache_saved_usd = 0.2 WHERE raw_model = 'gemini-4-carbon-low';
+      UPDATE usage_events SET cost_usd = 0, cache_saved_usd = 0, folded_model = raw_model WHERE raw_model LIKE '%helium';
+    `);
+    const snapshot = () => db.prepare('SELECT * FROM usage_events ORDER BY id').all();
+    const before = snapshot();
+    const summary = ledger.summarize({ environment: 'local' });
+    assert.equal(summary.estimatedCostUsd, 0.0735);
+    assert.equal(summary.cacheSavedUsd, 0.0665);
+    assert.equal(summary.heatmap[0].costUsd, summary.estimatedCostUsd);
+    assert.equal(summary.models.find(m => m.model === 'gemini-4-carbon').estimatedCostUsd, 0.042);
+    assert.equal(summary.models.find(m => m.model === 'gemini-4-helium').requests, 2);
+    assert.equal(ledger.summarize({ foldThinkingLevels: false }).models.length, 4);
+    assert.equal(ledger.summarize({ environment: 'ssh' }).estimatedCostUsd, 1);
+    assert.deepEqual(snapshot(), before);
+  });
+
   it('recalculates historical zeroes for summaries without rewriting the original ledger', (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-usage-history-'));
     const file = path.join(dir, 'ledger.sqlite');

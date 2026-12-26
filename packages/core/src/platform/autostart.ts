@@ -2,6 +2,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { AutoStartStatus } from '@antigravity-orbit/shared';
 import { atomicWritePrivateFile } from './paths.js';
 
@@ -70,15 +71,34 @@ export function resolveMacDaemonLaunchSpec(opts: AutoStartOptions = {}): {
   return { nodeBin, daemonScript, channelsDir };
 }
 
-export function resolveWindowsDesktopExePath(override?: string): string {
+export function resolveWindowsDesktopExePath(
+  override?: string,
+  entryPath = fileURLToPath(import.meta.url),
+  env = process.env,
+): string | null {
   if (override) return override;
-  const localAppData = process.env.LOCALAPPDATA ?? '';
-  const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files';
-  const candidates = [
-    path.join(localAppData, 'Antigravity Orbit', 'Antigravity Orbit.exe'),
-    path.join(programFiles, 'Antigravity Orbit', 'Antigravity Orbit.exe'),
-  ];
-  return candidates.find((p) => p && fs.existsSync(p)) ?? candidates[0]!;
+  const win = path.win32;
+  const roots: string[] = [];
+  // Only walk up from the Tauri bundle, never from a portable Core or dev script.
+  const entry = win.normalize(entryPath);
+  if (entry.toLowerCase().endsWith('\\resources\\core\\daemon.mjs')) {
+    roots.push(win.join(win.dirname(entry), '..', '..'));
+  }
+  for (const base of [env.LOCALAPPDATA, env.ProgramFiles ?? 'C:\\Program Files']) {
+    if (base) roots.push(win.join(base, 'Antigravity Orbit'));
+  }
+  for (const root of roots) {
+    if (!/^[a-z]:\\/i.test(root)) continue;
+    for (const name of ['antigravity-orbit-desktop.exe', 'Antigravity Orbit.exe']) {
+      const candidate = win.join(root, name);
+      try {
+        if (fs.lstatSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+      } catch {
+        // Another installation may be inaccessible to this user.
+      }
+    }
+  }
+  return null;
 }
 
 /**
@@ -237,8 +257,9 @@ export function setAutoStartEnabled(enabled: boolean, opts: AutoStartOptions = {
 
   if (platform === 'win32') {
     if (enabled) {
-      const exePath = resolveWindowsDesktopExePath(opts.appPathOverride);
       if (applyService) {
+        const exePath = resolveWindowsDesktopExePath(opts.appPathOverride);
+        if (!exePath) throw new Error('未找到 Antigravity Orbit 桌面程序，无法设置开机自启。');
         execFileSync(
           'reg',
           ['add', WIN_REG_KEY, '/v', WIN_REG_VALUE, '/t', 'REG_SZ', '/d', `"${exePath}" --hidden`, '/f'],

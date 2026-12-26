@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import orbitLogoUrl from './assets/logo.png';
+import { MODEL_SORT_OPTIONS, rankModelUsage, type ModelSort } from './model-usage';
 import {
   DEFAULT_CONFIG,
   maskEmail,
@@ -243,6 +244,7 @@ export function App() {
   const [accounts, setAccounts] = useState<SavedAccount[]>([]);
   const [proxyDiag, setProxyDiag] = useState<ProxyDiagnostics | null>(null);
   const [envFilter, setEnvFilter] = useState<EnvironmentKind | 'all'>('all');
+  const [modelSort, setModelSort] = useState<ModelSort>('totalTokens');
   const [daemonError, setDaemonError] = useState<string | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -610,7 +612,7 @@ export function App() {
   // --- Full 5-Page Desktop Console ---
   const totalEnvTokens = (usage?.localTokens ?? 0) + (usage?.sshTokens ?? 0);
   const localPct = totalEnvTokens > 0 ? Math.round(((usage?.localTokens ?? 0) / totalEnvTokens) * 100) : 100;
-  const maxModelTokens = Math.max(1, ...(usage?.models.map((m) => m.totalTokens) ?? [1]));
+  const modelRows = page === 'usage' && usage ? rankModelUsage(usage.models, modelSort) : [];
   const totalSelectedBytes = scanCandidates
     .filter((c) => selectedPaths.has(c.path))
     .reduce((acc, c) => acc + c.sizeBytes, 0);
@@ -624,7 +626,7 @@ export function App() {
           </div>
           <div>
             <div className="brand-title">Antigravity Orbit</div>
-            <div className="brand-ver">v{status?.version ?? '0.1.9'}</div>
+            <div className="brand-ver">v{status?.version ?? '0.1.10'}</div>
           </div>
         </div>
 
@@ -1041,31 +1043,42 @@ export function App() {
             </section>
 
             <section className="card">
-              <div className="card-title" style={{ marginBottom: 10 }}>
-                按模型族费用与 Token 分布
+              <div className="row between" style={{ marginBottom: 10 }}>
+                <div className="card-title">按模型族费用与 Token 分布</div>
+                <div className="row model-sort" role="group" aria-label="按所选指标降序排列模型族">
+                  {MODEL_SORT_OPTIONS.map(({ id, label }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`btn sm ${modelSort === id ? 'primary' : ''}`}
+                      aria-pressed={modelSort === id}
+                      title={`按${label}降序排列，最长条代表当前环境下的最高值`}
+                      onClick={() => setModelSort(id)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
-              {!usage || usage.models.length === 0 ? (
+              {modelRows.length === 0 ? (
                 <p className="muted">暂无用量记录。连接 Antigravity 对话后将自动采集。</p>
               ) : (
-                usage.models.map((m) => {
-                  const pct = Math.max(4, Math.round((m.totalTokens / maxModelTokens) * 100));
-                  return (
-                    <div key={m.model} className="model-row">
-                      <div className="row between">
-                        <strong>
-                          {m.model} <span className="muted">({m.requests} 次)</span>
-                        </strong>
-                        <span className="tabular muted">
-                          {fmtCompact(m.totalTokens)} tok · ${m.estimatedCostUsd.toFixed(4)} · 省 $
-                          {m.cacheSavedUsd.toFixed(2)}
-                        </span>
-                      </div>
-                      <div className="progress-track">
-                        <div className="progress-fill accent" style={{ width: `${pct}%` }} />
-                      </div>
+                modelRows.map(({ entry: m, percent }) => (
+                  <div key={m.model} className="model-row">
+                    <div className="row between">
+                      <strong>
+                        {m.model} <span className="muted">({m.requests} 次)</span>
+                      </strong>
+                      <span className="tabular muted">
+                        {fmtCompact(m.totalTokens)} tok · ${m.estimatedCostUsd.toFixed(4)} · 省 $
+                        {m.cacheSavedUsd.toFixed(4)}
+                      </span>
                     </div>
-                  );
-                })
+                    <div className="progress-track">
+                      <div className="progress-fill accent" style={{ width: `${percent}%` }} />
+                    </div>
+                  </div>
+                ))
               )}
             </section>
           </>

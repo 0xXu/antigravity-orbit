@@ -21,6 +21,7 @@ import {
   getAutoStartStatus,
   isInstalledDaemonMissing,
   resolveInstalledDaemonLocation,
+  resolveWindowsDesktopExePath,
   setAutoStartEnabled,
   type InstalledDaemonLocation,
 } from './platform/autostart.js';
@@ -49,7 +50,7 @@ import {
   probeTargetLiveTelemetry,
 } from './telemetry/collector.js';
 
-const APP_VERSION = '0.1.9';
+const APP_VERSION = '0.1.10';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -115,10 +116,7 @@ export class AntigravityOrbitDaemon {
       onConfigPatchFromPage: (patch) => {
         this.configStore.patch(patch);
       },
-      onOpenConsoleFromPage: (page: ConsolePage) => {
-        this.ipc.broadcast({ type: 'event', event: 'console.open', payload: { page } });
-        this.focusOrLaunchDesktopConsole();
-      },
+      onOpenConsoleFromPage: (page) => this.openDesktopConsole(page),
       onRuntimeRpcFromPage: async (method, params) => {
         if (method === 'translator.translate') {
           const cfg = this.configStore.get().translator;
@@ -159,38 +157,34 @@ export class AntigravityOrbitDaemon {
     });
   }
 
-  private focusOrLaunchDesktopConsole(): void {
+  private openDesktopConsole(page: ConsolePage): void {
+    this.ipc.broadcast({ type: 'event', event: 'console.open', payload: { page } });
     if (process.env.NODE_TEST_CONTEXT || process.env.ANTIGRAVITY_ORBIT_NO_LAUNCH === '1') return;
+    const onError = (error: unknown) => console.warn('Unable to open desktop console', error);
     try {
+      let command: string;
+      const args: string[] = [];
       if (process.platform === 'darwin') {
         const candidates = [
           '/Applications/Antigravity Orbit.app',
           path.join(process.env.HOME ?? '', 'Applications', 'Antigravity Orbit.app'),
         ];
-        const appTarget = candidates.find((p) => p && fs.existsSync(p)) ?? 'Antigravity Orbit';
-        const child = spawn('open', ['-a', appTarget], { detached: true, stdio: 'ignore' });
-        child.unref();
+        command = 'open';
+        args.push('-a', candidates.find((p) => fs.existsSync(p)) ?? 'Antigravity Orbit');
+      } else if (process.platform === 'win32') {
+        const exe = resolveWindowsDesktopExePath();
+        if (!exe) throw new Error('Antigravity Orbit desktop executable not found');
+        // Tauri forwards a second launch to the tray instance. Avoid cmd.exe
+        // interpreting shell metacharacters in custom installation paths.
+        command = exe;
+      } else {
         return;
       }
-      if (process.platform === 'win32') {
-        const localAppData = process.env.LOCALAPPDATA ?? '';
-        const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files';
-        const candidates = [
-          path.join(localAppData, 'Antigravity Orbit', 'Antigravity Orbit.exe'),
-          path.join(programFiles, 'Antigravity Orbit', 'Antigravity Orbit.exe'),
-        ];
-        const exe = candidates.find((p) => p && fs.existsSync(p));
-        if (exe) {
-          const child = spawn('cmd', ['/c', 'start', '', exe], {
-            detached: true,
-            stdio: 'ignore',
-            windowsHide: true,
-          });
-          child.unref();
-        }
-      }
-    } catch {
-      // Best-effort desktop focus/launch
+      const child = spawn(command, args, { detached: true, stdio: 'ignore' });
+      child.once('error', onError);
+      child.unref();
+    } catch (error) {
+      onError(error);
     }
   }
 
@@ -697,7 +691,7 @@ export class AntigravityOrbitDaemon {
       }
       case 'console.open': {
         const page = (params?.page as ConsolePage) || 'overview';
-        this.ipc.broadcast({ type: 'event', event: 'console.open', payload: { page } });
+        this.openDesktopConsole(page);
         return { ok: true, page };
       }
       case 'usage.summary':

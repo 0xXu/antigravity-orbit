@@ -1,5 +1,5 @@
 /**
- * Clean-room 512K Liquid Context Vial renderer.
+ * Liquid context vial renderer.
  * 24-node damped shallow-water wave simulation + rising bubble pool.
  * Strictly settles to 0fps after 1100ms of inactivity and resizes to 0x0 on VRAM reclaim.
  */
@@ -14,23 +14,20 @@ interface Bubble {
 }
 
 export class LiquidVialCanvas {
-  readonly canvas: HTMLCanvasElement;
-  private ctx: CanvasRenderingContext2D | null = null;
-  private targetFill = 0.08;
-  private currentFill = 0.08;
+  private readonly ctx: CanvasRenderingContext2D | null;
+  private targetFill = 0;
+  private currentFill = 0;
   private heights = new Float32Array(NODES);
   private velocities = new Float32Array(NODES);
   private bubbles: Bubble[] = [];
   private rafId: number | null = null;
   private lastExciteAt = 0;
-  private hidden = false;
-  private width = 22;
-  private height = 30;
 
-  constructor(width = 22, height = 30) {
-    this.width = width;
-    this.height = height;
-    this.canvas = document.createElement('canvas');
+  constructor(
+    private readonly canvas: HTMLCanvasElement,
+    private readonly width: number,
+    private readonly height: number,
+  ) {
     this.canvas.width = width * 2;
     this.canvas.height = height * 2;
     this.canvas.style.width = `${width}px`;
@@ -40,43 +37,42 @@ export class LiquidVialCanvas {
       this.bubbles.push({
         x: Math.random() * width,
         y: height * (0.4 + Math.random() * 0.5),
-        r: 0.9 + Math.random() * 1.1,
+        r: 0.5 + Math.random() * 0.65,
         vy: 8 + Math.random() * 10,
       });
     }
     this.drawFrame();
   }
 
-  setFillRatio(ratio: number, excite = true): void {
-    const clamped = Math.min(1, Math.max(0.02, ratio));
-    const delta = Math.abs(clamped - this.targetFill);
-    this.targetFill = clamped;
-    if (excite && delta > 0.002) {
-      this.velocities[Math.floor(NODES / 2)] = (clamped > this.currentFill ? -1 : 1) * 1.8;
-      this.excite();
-    } else {
-      this.drawFrame();
+  setFillRatio(ratio: number, animate: boolean): void {
+    const delta = ratio - this.targetFill;
+    this.targetFill = ratio;
+    if (!animate) {
+      if (this.rafId !== null || delta !== 0) this.settle();
+      return;
     }
-  }
-
-  excite(): void {
-    if (this.hidden) return;
+    // Tiny updates move the level without restarting the wave animation.
+    if (Math.abs(delta) <= 0.002) {
+      if (this.rafId === null && delta !== 0) this.settle();
+      return;
+    }
+    // A balanced impulse tilts the surface without changing the volume.
+    for (let i = 0; i < NODES; i++) {
+      this.velocities[i] = Math.sin((2 * Math.PI * i) / (NODES - 1)) * Math.sign(delta) * 24;
+    }
     this.lastExciteAt = performance.now();
     if (this.rafId === null) {
       this.rafId = requestAnimationFrame((now) => this.tick(now));
     }
   }
 
-  setHidden(hidden: boolean): void {
-    this.hidden = hidden;
-    if (hidden) {
-      this.reclaimVram();
-    } else {
-      this.canvas.width = this.width * 2;
-      this.canvas.height = this.height * 2;
-      this.ctx = this.canvas.getContext('2d');
-      this.drawFrame();
-    }
+  private settle(): void {
+    if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+    this.rafId = null;
+    this.currentFill = this.targetFill;
+    this.heights.fill(0);
+    this.velocities.fill(0);
+    this.drawFrame();
   }
 
   reclaimVram(): void {
@@ -90,6 +86,10 @@ export class LiquidVialCanvas {
 
   private tick(now: number): void {
     this.rafId = null;
+    if (now - this.lastExciteAt >= SETTLE_MS) {
+      this.settle();
+      return;
+    }
     const dt = 1 / 60;
 
     // Ease fill level
@@ -121,9 +121,7 @@ export class LiquidVialCanvas {
 
     this.drawFrame();
 
-    if (!this.hidden && now - this.lastExciteAt < SETTLE_MS) {
-      this.rafId = requestAnimationFrame((t) => this.tick(t));
-    }
+    this.rafId = requestAnimationFrame((t) => this.tick(t));
   }
 
   private drawFrame(): void {
@@ -139,13 +137,15 @@ export class LiquidVialCanvas {
     const w = this.width - pad * 2;
     const h = this.height - pad * 2;
     ctx.beginPath();
-    ctx.roundRect(pad, pad, w, h, 6);
-    ctx.save();
+    ctx.roundRect(pad, pad, w, h, 4);
+    ctx.strokeStyle = 'rgba(148,163,184,0.8)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
     ctx.clip();
 
     // Liquid color by fill ratio
     const color =
-      this.currentFill > 0.85 ? '#ef4444' : this.currentFill > 0.65 ? '#f59e0b' : '#3b82f6';
+      this.currentFill >= 0.85 ? '#ef4444' : this.currentFill >= 0.65 ? '#f59e0b' : '#3b82f6';
     const baseY = pad + h * (1 - this.currentFill);
 
     ctx.beginPath();
@@ -158,10 +158,11 @@ export class LiquidVialCanvas {
     ctx.lineTo(pad + w, pad + h);
     ctx.closePath();
     ctx.fillStyle = color;
-    ctx.globalAlpha = 0.82;
+    ctx.globalAlpha = 0.9;
     ctx.fill();
 
     // Bubbles
+    ctx.clip();
     ctx.fillStyle = 'rgba(255,255,255,0.55)';
     for (const b of this.bubbles) {
       if (b.y > baseY + 1) {
@@ -170,11 +171,6 @@ export class LiquidVialCanvas {
         ctx.fill();
       }
     }
-    ctx.restore();
-
-    ctx.strokeStyle = 'rgba(255,255,255,0.28)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
     ctx.restore();
   }
 }
