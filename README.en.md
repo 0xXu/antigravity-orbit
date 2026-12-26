@@ -69,7 +69,7 @@ Powered by a pure WebGL2 real-time optics renderer with automatic 0fps window-bl
 
 ### 3. Inline Hybrid HUD · Workbench Enhancements · Multi-Account Switching
 
-Real-time throughput (`tok/s`), prompt cache hit rate, and a radial context gauge embed seamlessly left of the composer's Turbo/Permissions trigger. Click to reveal the 5h / weekly dual-period quota popover or jump straight into the Desktop Console. Paired with long code block folding, safe inline Git Diff, and 4-phase WAL atomic account switching.
+The composer toolbar shows throughput, cache hit rate, and context usage. Switch between Hybrid, Capsules, and Vial in the Appearance & Visual Lab. The liquid level tracks the fraction of context used and updates without animation in Silent Eco or when reduced motion is enabled. Click the HUD to see 5-hour and weekly quotas or open the console. On Windows, this restores the existing window from the tray.
 
 <p align="center">
   <img src="docs/assets/screenshots/hud-and-workbench.webp" width="100%" alt="Inline Hybrid HUD, Safe Inline Diff, and Multi-Account WAL Center Preview" />
@@ -77,7 +77,9 @@ Real-time throughput (`tok/s`), prompt cache hit rate, and a radial context gaug
 
 ### 4. Tauri 2 Standalone Desktop Console
 
-Unifies dual-period quota overview, Local + SSH SQLite usage ledger (with a 26-week coding activity heatmap), and the 11-channel Appearance & Visual Lab with instant hot-sync to live IDE windows.
+Usage & Billing combines local and SSH records and shows a 26-week activity heatmap. Model families are ranked by total tokens by default. Choose estimated cost, cache savings, or request count to change the descending order. The highest value in the filtered results sets the full bar length.
+
+API cost estimates for Gemini 4 Carbon and Helium use [Google Cloud global on-demand rates](https://cloud.google.com/model-garden/pricing). Cache writes use the input price when there is no separate write rate. Summaries recalculate previously unpriced records and Carbon estimates matching the old rates without modifying the original ledger.
 
 <p align="center">
   <img src="docs/assets/screenshots/console.webp" width="100%" alt="Antigravity Orbit Standalone Desktop Console Preview" />
@@ -101,7 +103,7 @@ Unifies dual-period quota overview, Local + SSH SQLite usage ledger (with a 26-w
 | Channel ID | Responsibility | Load Condition | Budget Cap |
 | :--- | :--- | :--- | :---: |
 | `ch01-core` | Microkernel base, theme system, WebGL2 optics, streaming ink fade | Always on | 850 KB |
-| `ch02-hud` | Hybrid telemetry HUD & context ring canvas | `hud.enabled` | 80 KB |
+| `ch02-hud` | Telemetry HUD with a context ring or liquid gauge | `hud.enabled` | 80 KB |
 | `ch03-i18n` | Non-invasive UI localization (with host auto-yield) | `i18n.enabled && language !== 'en'` | 550 KB |
 | `ch04-workbench` | Code folding, outline rail, `/btw` context menu, effort slider | `workbench.enabled` | 80 KB |
 | `ch05-translator` | Dual-mode thought process translation overlay | `translator.mode !== 'off'` | 60 KB |
