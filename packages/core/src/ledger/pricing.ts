@@ -5,12 +5,26 @@ const THINKING_SUFFIX_RE = /-(?:low|medium|med|high|xhigh|max|minimal|tiered|thi
 export function foldModelFamily(rawModel: string): string {
   const trimmed = rawModel.trim().toLowerCase();
   if (!trimmed) return 'unknown';
+  // Desktop and the public API use different IDs for the same model.
   let current = trimmed;
+  if (/^gemini[ _-]+(?:4[ _-]+(?:helium|carbon)|helium)(?=$|[ _-])/.test(trimmed)) {
+    current = trimmed.replace(/[ _]+/g, '-').replace(/^gemini-helium/, 'gemini-4-helium');
+  }
   while (THINKING_SUFFIX_RE.test(current)) {
     current = current.replace(THINKING_SUFFIX_RE, '');
   }
   return current;
 }
+
+// Only used to identify estimates persisted by Orbit through v0.1.9.
+export const LEGACY_CARBON_PRICING: readonly ModelPricingEntry[] = [{
+  baseModel: 'gemini-4-carbon',
+  effectiveFrom: '2026-06-01',
+  tiers: [{
+    upToTokens: null, inputPerMillion: 0.3, cacheReadPerMillion: 0.075,
+    cacheWritePerMillion: 0.3, outputPerMillion: 1.2,
+  }],
+}];
 
 export const DEFAULT_PRICING_CATALOG: readonly ModelPricingEntry[] = [
   // Standard global API estimates. Cache writes use the 5-minute price on Claude.
@@ -33,6 +47,22 @@ export const DEFAULT_PRICING_CATALOG: readonly ModelPricingEntry[] = [
   },
   // https://cloud.google.com/model-garden/pricing
   // Until the separate cache-write price takes effect, count writes as input.
+  {
+    baseModel: 'gemini-4-helium',
+    effectiveFrom: '2026-12-18',
+    tiers: [{
+      upToTokens: null, inputPerMillion: 1.5, cacheReadPerMillion: 0.075,
+      cacheWritePerMillion: 1.5, outputPerMillion: 7.5,
+    }],
+  },
+  {
+    baseModel: 'gemini-4-helium',
+    effectiveFrom: '2027-01-12',
+    tiers: [{
+      upToTokens: null, inputPerMillion: 1.5, cacheReadPerMillion: 0.075,
+      cacheWritePerMillion: 1.875, outputPerMillion: 7.5,
+    }],
+  },
   {
     baseModel: 'gemini-4-hydrogen',
     effectiveFrom: '2026-11-12',
@@ -69,18 +99,23 @@ export const DEFAULT_PRICING_CATALOG: readonly ModelPricingEntry[] = [
       },
     ],
   },
+  // Global introductory pricing through November 30. No separate Carbon
+  // write rate is listed, so cache writes use the input price.
   {
     baseModel: 'gemini-4-carbon',
-    effectiveFrom: '2026-06-01',
-    tiers: [
-      {
-        upToTokens: null,
-        inputPerMillion: 0.3,
-        cacheReadPerMillion: 0.075,
-        cacheWritePerMillion: 0.3,
-        outputPerMillion: 1.2,
-      },
-    ],
+    effectiveFrom: '2026-11-10',
+    tiers: [{
+      upToTokens: null, inputPerMillion: 2, cacheReadPerMillion: 0.10,
+      cacheWritePerMillion: 2, outputPerMillion: 10,
+    }],
+  },
+  {
+    baseModel: 'gemini-4-carbon',
+    effectiveFrom: '2026-12-01',
+    tiers: [{
+      upToTokens: null, inputPerMillion: 4, cacheReadPerMillion: 0.20,
+      cacheWritePerMillion: 4, outputPerMillion: 20,
+    }],
   },
   {
     baseModel: 'gemini-4-argon',

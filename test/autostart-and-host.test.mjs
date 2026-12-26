@@ -10,9 +10,43 @@ import {
   hasRemoteDebuggingPortArg,
   isInstalledDaemonMissing,
   resolveInstalledDaemonLocation,
+  resolveWindowsDesktopExePath,
   setAutoStartEnabled,
 } from '../packages/core/dist/main.js';
 import { DEFAULT_CONFIG, normalizeConfig } from '../packages/shared/dist/index.js';
+
+describe('core/platform: Windows desktop console', () => {
+  const daemon = 'D:\\工具 & Apps\\Orbit\\resources\\core\\daemon.mjs';
+  const desktop = 'D:\\工具 & Apps\\Orbit\\antigravity-orbit-desktop.exe';
+  const env = { LOCALAPPDATA: 'C:\\Users\\test\\AppData\\Local', ProgramFiles: 'C:\\Program Files' };
+  const local = env.LOCALAPPDATA + '\\Antigravity Orbit\\antigravity-orbit-desktop.exe';
+  const legacy = env.ProgramFiles + '\\Antigravity Orbit\\Antigravity Orbit.exe';
+
+  it('prefers the bundled desktop sibling over other installations, then falls back to known names', (t) => {
+    const files = new Set([desktop, local, legacy]);
+    t.mock.method(fs, 'lstatSync', (file) => ({ isFile: () => files.has(file) }));
+    assert.equal(resolveWindowsDesktopExePath(undefined, daemon, env), desktop);
+    files.delete(desktop);
+    assert.equal(resolveWindowsDesktopExePath(undefined, daemon, env), local);
+    files.delete(local);
+    assert.equal(resolveWindowsDesktopExePath(undefined, daemon, env), legacy);
+    files.delete(legacy);
+    assert.equal(resolveWindowsDesktopExePath(undefined, daemon, env), null);
+  });
+
+  it('does not search the working directory, arbitrary ancestors, or remote paths', (t) => {
+    const probe = t.mock.method(fs, 'lstatSync', () => ({ isFile: () => true }));
+    for (const entry of [
+      'resources\\core\\daemon.mjs',
+      'D:\\Downloads\\portable\\core\\daemon.mjs',
+      'D:\\project\\packages\\core\\dist\\main.js',
+      '\\\\server\\share\\resources\\core\\daemon.mjs',
+    ]) {
+      assert.equal(resolveWindowsDesktopExePath(undefined, entry, { ProgramFiles: 'relative' }), null);
+    }
+    assert.equal(probe.mock.callCount(), 0);
+  });
+});
 
 describe('core/platform: autostart LaunchAgent & bare-host CDP detection', () => {
   it('writes and removes macOS independent daemon LaunchAgent plist cleanly in an isolated home directory', () => {
