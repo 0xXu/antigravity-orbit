@@ -674,6 +674,15 @@ body {
   border-radius: 2px;
 }
 
+.model-sort {
+  gap: 6px;
+}
+
+.model-sort .btn {
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
 .model-row {
   display: flex;
   flex-direction: column;
