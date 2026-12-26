@@ -7,7 +7,7 @@ import type {
 } from '@antigravity-orbit/shared';
 import type { CdpClientLike } from '../cdp/client.js';
 import { fuseAccountQuota } from '../quota/fusion.js';
-import type { UsageLedger } from '../ledger/store.js';
+import { isEmptyUsage, type UsageLedger } from '../ledger/store.js';
 
 interface ProtoTimestamp {
   readonly seconds?: number | string;
@@ -433,7 +433,8 @@ export function buildQuotaAndHudFromProbe(
   let lastTtftMs: number | null = null;
   let currentModel = 'Antigravity';
 
-  for (const g of probe.generatorUsages) {
+  const turns = probe.generatorUsages.filter(g => !isEmptyUsage(g, g.durationMs, g.ttftMs));
+  for (const g of turns) {
     const outTok = g.outputThinking + g.outputReply;
     const turnTok = g.inputUncached + g.cacheRead + g.cacheWrite + outTok;
     totalInputAll += g.inputUncached + g.cacheRead;
@@ -556,6 +557,9 @@ export function buildQuotaAndHudFromProbe(
       : null;
 
   const ledgerSummary = opts.ledger?.summarize({ accountEmail: email, foldThinkingLevels: true });
+  // If a trajectory only has placeholders, its measured usage is zero. Do
+  // not fill it with totals from unrelated conversations on this account.
+  const fallback = probe.generatorUsages.length === 0 ? ledgerSummary : undefined;
   const avgTps =
     totalStreamMs > 0
       ? Number(((totalOutputTokens / totalStreamMs) * 1000).toFixed(1))
@@ -563,18 +567,18 @@ export function buildQuotaAndHudFromProbe(
   const cacheHitRate =
     totalInputAll > 0
       ? Number((totalCacheRead / totalInputAll).toFixed(4))
-      : prevSameCid?.cacheHitRate ?? ledgerSummary?.cacheHitRate ?? 0;
+      : prevSameCid?.cacheHitRate ?? fallback?.cacheHitRate ?? 0;
 
   const hud: HudMetricsSnapshot = {
     conversationId: probe.activeCid ?? 'active',
     activity: probe.activity,
-    turns: probe.generatorUsages.length || prevSameCid?.turns || ledgerSummary?.totalRequests || 0,
-    currentTurnMs: probe.generatorUsages.at(-1)?.durationMs ?? prevSameCid?.currentTurnMs ?? 0,
+    turns: prevSameCid?.turns ?? fallback?.totalRequests ?? turns.length,
+    currentTurnMs: turns.at(-1)?.durationMs ?? prevSameCid?.currentTurnMs ?? 0,
     avgTps,
     ttftMs: lastTtftMs ?? prevSameCid?.ttftMs ?? null,
     activeSubagents: probe.activeSubagents,
     activeSubagentNames: probe.activeSubagentNames,
-    totalTokens: totalTokens || prevSameCid?.totalTokens || ledgerSummary?.totalTokens || 0,
+    totalTokens: prevSameCid?.totalTokens ?? fallback?.totalTokens ?? totalTokens,
     cacheHitRate,
     estimatedCostUsd: ledgerSummary?.estimatedCostUsd ?? 0,
     cacheSavedUsd: ledgerSummary?.cacheSavedUsd ?? 0,

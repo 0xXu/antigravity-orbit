@@ -3,12 +3,24 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   HeatmapDay,
   ModelUsageAggregate,
+  TokenUsageTuple,
   UsageFilter,
   UsageRecordInput,
   UsageSummary,
 } from '@antigravity-orbit/shared';
 import { ensurePrivateDir } from '../platform/paths.js';
 import { calculateUsageCost, foldModelFamily, LEGACY_CARBON_PRICING } from './pricing.js';
+
+// A context size can appear before a turn has any measured usage.
+export function isEmptyUsage(tokens: TokenUsageTuple, durationMs: number, ttftMs?: number | null): boolean {
+  return tokens.inputUncached === 0 && tokens.cacheRead === 0 && tokens.cacheWrite === 0 &&
+    tokens.outputThinking === 0 && tokens.outputReply === 0 && durationMs === 0 && (ttftMs ?? 0) === 0;
+}
+
+// Apply the same rule to historical data, preserving any recorded monetary value.
+const EMPTY_ROW = `input_uncached = 0 AND cache_read = 0 AND cache_write = 0
+  AND output_thinking = 0 AND output_reply = 0 AND duration_ms = 0 AND COALESCE(ttft_ms, 0) = 0
+  AND cost_usd = 0 AND cache_saved_usd = 0`;
 
 interface LedgerRow {
   raw_model: string;
@@ -76,14 +88,24 @@ export class UsageLedger {
         input_uncached, cache_read, cache_write, output_thinking, output_reply,
         duration_ms, ttft_ms, cost_usd, cache_saved_usd
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(trajectory_id, execution_id) DO UPDATE SET
+        account_email = excluded.account_email, environment = excluded.environment, ssh_host = excluded.ssh_host,
+        raw_model = excluded.raw_model, folded_model = excluded.folded_model,
+        timestamp_ms = excluded.timestamp_ms, day_key = excluded.day_key, context_tokens = excluded.context_tokens,
+        input_uncached = excluded.input_uncached, cache_read = excluded.cache_read, cache_write = excluded.cache_write,
+        output_thinking = excluded.output_thinking, output_reply = excluded.output_reply,
+        duration_ms = excluded.duration_ms, ttft_ms = excluded.ttft_ms,
+        cost_usd = excluded.cost_usd, cache_saved_usd = excluded.cache_saved_usd
+      WHERE ${EMPTY_ROW}
     `);
   }
 
   /**
-   * Inserts a normalized usage record. Fork-clones (e.g. BTW side-question cloned prefixes)
-   * sharing the same (trajectory_id, execution_id) are automatically deduplicated via INSERT OR IGNORE.
+   * Keep the first real observation per execution across polls and fork-clones.
+   * Only older daemons' empty placeholders can be filled by a later observation.
    */
   record(input: UsageRecordInput): boolean {
+    if (isEmptyUsage(input.tokens, input.durationMs, input.ttftMs)) return false;
     const folded = foldModelFamily(input.rawModel);
     const { costUsd, cacheSavedUsd } = calculateUsageCost(
       input.rawModel,
@@ -137,7 +159,7 @@ export class UsageLedger {
   }
 
   summarize(filter: UsageFilter = {}): UsageSummary {
-    const clauses: string[] = [];
+    const clauses = [`NOT (${EMPTY_ROW})`];
     const params: Array<string | number> = [];
 
     if (filter.environment && filter.environment !== 'all') {
@@ -153,13 +175,12 @@ export class UsageLedger {
       params.push(filter.sinceMs);
     }
 
-    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = this.db
       .prepare(
         `SELECT raw_model, environment, timestamp_ms, context_tokens,
                 input_uncached, cache_read, cache_write, output_thinking, output_reply,
                 cost_usd, cache_saved_usd, day_key
-         FROM usage_events ${whereSql}`,
+         FROM usage_events WHERE ${clauses.join(' AND ')}`,
       )
       .all(...params) as unknown as LedgerRow[];
 
@@ -192,7 +213,7 @@ export class UsageLedger {
       // Recompute the family for aliases that older daemons stored separately.
       const family = foldModelFamily(row.raw_model);
       const missing = row.cost_usd === 0 && row.cache_saved_usd === 0;
-      if (missing || family === 'gemini-4-carbon' || family.startsWith('gemini-4-carbon-')) {
+      if (missing || LEGACY_CARBON_PRICING.some(({ baseModel }) => family === baseModel || family.startsWith(`${baseModel}-`))) {
         const tokens = {
           inputUncached: row.input_uncached,
           cacheRead: row.cache_read,

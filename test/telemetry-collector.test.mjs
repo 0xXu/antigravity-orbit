@@ -306,6 +306,38 @@ describe('core/telemetry: collector normalization and UsageLedger ingestion', ()
     assert.equal(accountQuota?.models?.[0]?.effectiveRemainingFraction, 0.7);
   });
 
+  it('ignores context-only samples without losing the conversation context or a later completed turn', (t) => {
+    const ledger = new UsageLedger(':memory:');
+    t.after(() => ledger.close());
+    const sample = {
+      index: 0, model: 'Gemini Helium (Low)', inputUncached: 0, cacheRead: 0, cacheWrite: 0,
+      outputThinking: 0, outputReply: 0, ttftMs: 0, durationMs: 0,
+      timestampMs: Date.UTC(2026, 11, 25), contextTokens: 12_000,
+    };
+    const complete = { ...sample, model: 'gemini-4-helium', cacheRead: 1000, outputReply: 50, durationMs: 2000, ttftMs: 70 };
+    const observe = (activeCid, generatorUsages) => buildQuotaAndHudFromProbe({
+      activeCid, generatorUsages, email: 'dev@example.com', activity: 'idle',
+      contextUsed: sample.contextTokens, contextLimit: 512_000, modelConfigs: [], quotaGroups: [],
+    }, { environment: 'local', ledger }).hud;
+
+    observe('another-session', [complete]);
+    const pending = observe('current', [sample]);
+    assert.equal(pending.turns, 0);
+    assert.equal(pending.totalTokens, 0);
+    assert.equal(pending.cacheHitRate, 0);
+    assert.equal(pending.contextUsed, sample.contextTokens);
+    assert.equal(ledger.summarize().totalRequests, 1);
+    const live = observe('current', [complete, { ...sample, index: 1 }]);
+    assert.equal(live.turns, 1);
+    assert.equal(live.ttftMs, complete.ttftMs);
+    assert.equal(live.currentTurnMs, complete.durationMs);
+    assert.equal(live.currentModel, complete.model);
+    assert.equal(live.totalTokens, 1050);
+    observe('current', [complete]);
+    assert.equal(ledger.summarize().totalRequests, 2);
+    assert.equal(ledger.summarize().totalTokens, 2100);
+  });
+
   it('preserves previous HUD turn metrics when trajectory polling is skipped on idle ticks', () => {
     const previousHud = {
       conversationId: 'cid-123',
