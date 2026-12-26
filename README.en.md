@@ -79,6 +79,8 @@ The composer toolbar shows throughput, cache hit rate, and context usage. Switch
 
 Usage & Billing combines local and SSH records and shows a 26-week activity heatmap. Model families are ranked by total tokens by default. Choose estimated cost, cache savings, or request count to change the descending order. The highest value in the filtered results sets the full bar length.
 
+The ledger groups display names and reasoning levels using the model catalog. Context estimates without tokens or timing data do not count as requests. If actual usage arrives later for the same turn, Orbit fills in the empty record left by older versions.
+
 API cost estimates for Gemini 4 Carbon and Helium use [Google Cloud global on-demand rates](https://cloud.google.com/model-garden/pricing). Cache writes use the input price when there is no separate write rate. Summaries recalculate previously unpriced records and Carbon estimates matching the old rates without modifying the original ledger.
 
 <p align="center">

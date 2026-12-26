@@ -1,17 +1,26 @@
 import type { ModelPricingEntry, PricingTier, TokenUsageTuple } from '@antigravity-orbit/shared';
 
-const THINKING_SUFFIX_RE = /-(?:low|medium|med|high|xhigh|max|minimal|tiered|thinking)$/i;
+const THINKING_LEVEL = '(?:low|medium|med|high|xhigh|max|minimal|tiered|thinking)';
+const THINKING_SUFFIX_RE = new RegExp(String.raw`(?:[ _-]${THINKING_LEVEL}|[-_]?\(\s*${THINKING_LEVEL}\s*\))$`);
 
 export function foldModelFamily(rawModel: string): string {
-  const trimmed = rawModel.trim().toLowerCase();
-  if (!trimmed) return 'unknown';
-  // Desktop and the public API use different IDs for the same model.
-  let current = trimmed;
-  if (/^gemini[ _-]+(?:4[ _-]+(?:helium|carbon)|helium)(?=$|[ _-])/.test(trimmed)) {
-    current = trimmed.replace(/[ _]+/g, '-').replace(/^gemini-helium/, 'gemini-4-helium');
+  return resolveFamily(rawModel, MODEL_FAMILIES) ?? rawModel.trim().toLowerCase();
+}
+
+function resolveFamily(rawModel: string, families: ReadonlyMap<string, string | null>): string | null {
+  let current = rawModel.trim().toLowerCase();
+  let id = current.replace(/[\s_]+/g, '-');
+  // A catalog ID can itself end with an effort word (e.g. "Max").
+  while (!families.has(id) && THINKING_SUFFIX_RE.test(current)) {
+    current = current.replace(THINKING_SUFFIX_RE, '').trimEnd();
+    id = current.replace(/[\s_]+/g, '-');
   }
-  while (THINKING_SUFFIX_RE.test(current)) {
-    current = current.replace(THINKING_SUFFIX_RE, '');
+  if (!current) return 'unknown';
+  // Prefer the longest matching ID and preserve variant suffixes (e.g. "-preview").
+  for (let end = id.length; end > 0; end = id.lastIndexOf('-', end - 1)) {
+    const prefix = id.slice(0, end);
+    const family = families.get(prefix);
+    if (family !== undefined) return family === null ? null : family + id.slice(end);
   }
   return current;
 }
@@ -198,6 +207,25 @@ export const DEFAULT_PRICING_CATALOG: readonly ModelPricingEntry[] = [
   },
 ];
 
+// Display names can omit the generation between provider and family, or
+// show a dotted version. Only use aliases that resolve to one catalog ID.
+function indexFamilies(catalog: readonly ModelPricingEntry[]) {
+  const ids = new Set(catalog.map(item => item.baseModel));
+  const families = new Map<string, string | null>();
+  for (const id of ids) {
+    families.set(id, id);
+    const shorthand = id.replace(/^([^-]+)-\d+-(?=[a-z])/, '$1-');
+    const dotted = id.replace(/(\d)-(\d)/, '$1.$2');
+    for (const alias of [shorthand, dotted]) {
+      if (ids.has(alias)) continue;
+      families.set(alias, families.has(alias) ? null : id);
+    }
+  }
+  return families;
+}
+const MODEL_FAMILIES = indexFamilies(DEFAULT_PRICING_CATALOG);
+const LEGACY_FAMILIES = indexFamilies(LEGACY_CARBON_PRICING);
+
 export interface CostBreakdown {
   readonly costUsd: number;
   readonly cacheSavedUsd: number;
@@ -220,7 +248,10 @@ export function calculateUsageCost(
   catalog: readonly ModelPricingEntry[] = DEFAULT_PRICING_CATALOG,
   timestampMs = Date.now(),
 ): CostBreakdown {
-  const folded = foldModelFamily(rawModel).replace(/[ _]+/g, '-').replace(/^(claude-(?:opus|sonnet)-5)\.5\b/, '$1-5');
+  const families = catalog === DEFAULT_PRICING_CATALOG ? MODEL_FAMILIES
+    : catalog === LEGACY_CARBON_PRICING ? LEGACY_FAMILIES : indexFamilies(catalog);
+  const folded = resolveFamily(rawModel, families)?.replace(/[ _]+/g, '-');
+  if (!folded) return { costUsd: 0, cacheSavedUsd: 0, matchedModel: null };
   // Use the earliest known estimate for records predating the catalog.
   let entry: ModelPricingEntry | undefined;
   for (const item of catalog) {

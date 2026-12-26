@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { version as desktopVersion } from '../package.json';
 import orbitLogoUrl from './assets/logo.png';
 import { MODEL_SORT_OPTIONS, rankModelUsage, type ModelSort } from './model-usage';
 import {
@@ -626,7 +627,7 @@ export function App() {
           </div>
           <div>
             <div className="brand-title">Antigravity Orbit</div>
-            <div className="brand-ver">v{status?.version ?? '0.1.10'}</div>
+            <div className="brand-ver">v{status?.version ?? desktopVersion}</div>
           </div>
         </div>
 

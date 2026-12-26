@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import {
   resolveActiveChannels,
   type AccountQuotaSummary,
@@ -14,6 +14,7 @@ import {
   type UsageRecordInput,
   type VisualBudgetMode,
 } from '@antigravity-orbit/shared';
+import corePackage from '../package.json' with { type: 'json' };
 import { ConfigStore } from './config/store.js';
 import { LocalIpcServer } from './ipc/server.js';
 import { resolvePaths } from './platform/paths.js';
@@ -50,7 +51,7 @@ import {
   probeTargetLiveTelemetry,
 } from './telemetry/collector.js';
 
-const APP_VERSION = '0.1.10';
+const APP_VERSION = corePackage.version;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -795,11 +796,7 @@ export * from './services/proxy.js';
 export * from './maintenance/cleaner.js';
 export * from './services/updater.js';
 
-const isMainEntry =
-  typeof process.argv[1] === 'string' &&
-  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-
-if (isMainEntry) {
+if (import.meta.main) {
   const daemon = new AntigravityOrbitDaemon();
   const shutdown = () => {
     void daemon.stop().finally(() => process.exit(0));

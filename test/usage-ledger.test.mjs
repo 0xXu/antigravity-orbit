@@ -133,6 +133,101 @@ describe('core/ledger/pricing: model folding and tiered cost calculation', () =>
 });
 
 describe('core/ledger/store: UsageLedger', () => {
+  const placeholder = {
+    trajectoryId: 'pending', executionId: 'gm-0', accountEmail: 'dev@example.com', environment: 'local',
+    rawModel: 'Gemini Helium (Low)', timestampMs: Date.UTC(2026, 11, 24), contextTokens: 42_000,
+    tokens: { inputUncached: 0, cacheRead: 0, cacheWrite: 0, outputThinking: 0, outputReply: 0 },
+    durationMs: 0, ttftMs: 0,
+  };
+
+  it('does not claim an execution ID for a context-only sample, regardless of model or index', (t) => {
+    const ledger = new UsageLedger(':memory:');
+    t.after(() => ledger.close());
+    assert.equal(ledger.record(placeholder), false);
+    assert.equal(ledger.record({ ...placeholder, executionId: 'other', rawModel: 'custom', ttftMs: undefined }), false);
+    assert.deepEqual(ledger.summarize().models, []);
+    const input = { ...placeholder, tokens: { ...placeholder.tokens, inputUncached: 1000 } };
+    assert.equal(ledger.record(input), true);
+    assert.equal(ledger.record(input), false);
+    assert.equal(ledger.record({ ...input, executionId: 'other', rawModel: 'gemini-4-helium' }), true);
+    const summary = ledger.summarize();
+    assert.deepEqual(summary.models.map(m => [m.model, m.requests, m.totalTokens]), [['gemini-4-helium', 2, 2000]]);
+    assert.equal(summary.estimatedCostUsd, 0.003);
+    assert.equal(ledger.summarize({ foldThinkingLevels: false }).models.length, 2);
+  });
+
+  it('retains any individual token counter or timing signal, even when the cost is zero', (t) => {
+    const ledger = new UsageLedger(':memory:');
+    t.after(() => ledger.close());
+    for (const key of Object.keys(placeholder.tokens)) {
+      assert.equal(ledger.record({ ...placeholder, executionId: key, tokens: { ...placeholder.tokens, [key]: 1 } }), true);
+    }
+    for (const key of ['durationMs', 'ttftMs']) {
+      assert.equal(ledger.record({ ...placeholder, executionId: key, [key]: 1 }), true);
+    }
+    assert.equal(ledger.summarize().totalRequests, 7);
+    assert.equal(ledger.summarize().totalTokens, 5);
+  });
+
+  it('fills in tokens once when timing arrives first for the same execution', (t) => {
+    const ledger = new UsageLedger(':memory:');
+    t.after(() => ledger.close());
+    const timed = { ...placeholder, ttftMs: 120 };
+    const completed = { ...placeholder, tokens: { ...placeholder.tokens, inputUncached: 48_000 } };
+    assert.equal(ledger.record(placeholder), false);
+    assert.equal(ledger.record(timed), true);
+    assert.equal(ledger.record(timed), false);
+    assert.equal(ledger.summarize().totalRequests, 1);
+    assert.equal(ledger.record(completed), true);
+    assert.equal(ledger.record(completed), false);
+    assert.equal(ledger.record(timed), false);
+    const summary = ledger.summarize();
+    assert.equal(summary.totalRequests, 1);
+    assert.equal(summary.totalTokens, 48_000);
+    assert.equal(summary.estimatedCostUsd, 0.072);
+  });
+
+  it('excludes legacy placeholders from all totals and only fills them with a real observation of the same turn', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-context-only-'));
+    const file = path.join(dir, 'ledger.sqlite');
+    const ledger = new UsageLedger(file);
+    const db = new DatabaseSync(file);
+    t.after(() => {
+      db.close();
+      ledger.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    for (const id of ['pending', 'empty', 'billed']) {
+      ledger.record({ ...placeholder, trajectoryId: id, durationMs: 1 });
+    }
+    db.exec(`UPDATE usage_events SET duration_ms = 0, folded_model = lower(raw_model),
+      ttft_ms = CASE WHEN trajectory_id = 'empty' THEN NULL ELSE 0 END,
+      cost_usd = CASE WHEN trajectory_id = 'billed' THEN 1 ELSE 0 END`);
+    const rows = () => db.prepare('SELECT * FROM usage_events ORDER BY id').all();
+    const before = rows();
+    assert.equal(ledger.summarize().totalRequests, 1);
+    assert.equal(ledger.summarize().estimatedCostUsd, 1);
+    assert.equal(ledger.summarize({ foldThinkingLevels: false }).heatmap[0].requests, 1);
+    assert.deepEqual(rows(), before);
+    const completed = {
+      ...placeholder, rawModel: 'gemini-4-helium', environment: 'ssh', sshHost: 'host',
+      timestampMs: Date.UTC(2026, 11, 25), tokens: { ...placeholder.tokens, cacheRead: 100_000 },
+    };
+    assert.equal(ledger.record({ ...placeholder, durationMs: 200, ttftMs: 80 }), true);
+    assert.equal(ledger.record(completed), true);
+    assert.equal(ledger.record({ ...completed, trajectoryId: 'billed' }), false);
+    assert.equal(ledger.record({ ...completed, durationMs: 100 }), false);
+    const summary = ledger.summarize({ environment: 'ssh', sinceMs: completed.timestampMs });
+    assert.equal(summary.totalRequests, 1);
+    assert.equal(summary.sshTokens, 100_000);
+    assert.equal(summary.cacheSavedUsd, 0.1425);
+    assert.deepEqual(summary.heatmap, [{ date: '2026-12-25', tokens: 100_000, requests: 1, costUsd: 0.0075 }]);
+    assert.equal(rows()[0].id, before[0].id);
+    assert.equal(rows()[0].duration_ms, 200);
+    assert.equal(rows()[0].ttft_ms, 80);
+    assert.deepEqual(rows().slice(1), before.slice(1));
+  });
+
   it('corrects only legacy Carbon estimates and missing Helium costs in filtered summaries', (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-usage-gemini-'));
     const file = path.join(dir, 'ledger.sqlite');
