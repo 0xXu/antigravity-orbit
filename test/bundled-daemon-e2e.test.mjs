@@ -107,7 +107,8 @@ describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
     const entry = process.platform === 'win32' ? standalone : path.join(tmpStateDir, 'linked.mjs');
     if (entry !== standalone) fs.symlinkSync(standalone, entry);
     const child = spawn(process.execPath, [entry], {
-      cwd: tmpStateDir,
+      // Windows helpers such as tasklist may outlive Core and lock their inherited cwd.
+      cwd: os.tmpdir(),
       env: {
         ...process.env,
         ANTIGRAVITY_ORBIT_STATE_DIR: tmpStateDir,
@@ -117,6 +118,8 @@ describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    // 'exit' can fire before the child's stdio handles are closed.
+    const closed = new Promise((resolve) => child.once('close', (code, signal) => resolve({ code, signal })));
 
     let stderr = '';
     child.stderr.setEncoding('utf8');
@@ -190,9 +193,8 @@ describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
       assert.equal(proxyRes.result.mode, 'off');
 
       // 5. Graceful shutdown on SIGTERM (Windows TerminateProcess reports code=null, signal='SIGTERM')
-      const exitPromise = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
       child.kill('SIGTERM');
-      const exit = await exitPromise;
+      const exit = await closed;
       if (process.platform === 'win32') {
         assert.ok(
           exit.code === 0 || exit.signal === 'SIGTERM',
@@ -202,10 +204,12 @@ describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
         assert.equal(exit.code, 0, `Expected clean exit code 0, got ${JSON.stringify(exit)} (stderr: ${stderr})`);
       }
     } finally {
-      if (child.exitCode === null) {
+      if (child.exitCode === null && child.signalCode === null) {
         child.kill('SIGKILL');
       }
-      fs.rmSync(tmpStateDir, { recursive: true, force: true });
+      await closed;
+      // Windows can briefly retain file locks after process termination.
+      await fs.promises.rm(tmpStateDir, { recursive: true, force: true, maxRetries: 5 });
     }
   });
 });
