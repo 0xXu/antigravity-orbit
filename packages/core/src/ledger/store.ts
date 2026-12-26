@@ -8,11 +8,10 @@ import type {
   UsageSummary,
 } from '@antigravity-orbit/shared';
 import { ensurePrivateDir } from '../platform/paths.js';
-import { calculateUsageCost, foldModelFamily } from './pricing.js';
+import { calculateUsageCost, foldModelFamily, LEGACY_CARBON_PRICING } from './pricing.js';
 
 interface LedgerRow {
   raw_model: string;
-  folded_model: string;
   environment: string;
   timestamp_ms: number;
   context_tokens: number;
@@ -157,7 +156,7 @@ export class UsageLedger {
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = this.db
       .prepare(
-        `SELECT raw_model, folded_model, environment, timestamp_ms, context_tokens,
+        `SELECT raw_model, environment, timestamp_ms, context_tokens,
                 input_uncached, cache_read, cache_write, output_thinking, output_reply,
                 cost_usd, cache_saved_usd, day_key
          FROM usage_events ${whereSql}`,
@@ -190,18 +189,26 @@ export class UsageLedger {
     let sshTokens = 0;
 
     for (const row of rows) {
-      // Earlier daemons persisted zero when a model was missing from the catalog.
-      // Reprice only those rows in the query result, leaving the original ledger intact.
-      if (row.cost_usd === 0 && row.cache_saved_usd === 0) {
-        const estimate = calculateUsageCost(row.raw_model, {
+      // Recompute the family for aliases that older daemons stored separately.
+      const family = foldModelFamily(row.raw_model);
+      const missing = row.cost_usd === 0 && row.cache_saved_usd === 0;
+      if (missing || family === 'gemini-4-carbon' || family.startsWith('gemini-4-carbon-')) {
+        const tokens = {
           inputUncached: row.input_uncached,
           cacheRead: row.cache_read,
           cacheWrite: row.cache_write,
           outputThinking: row.output_thinking,
           outputReply: row.output_reply,
-        }, row.context_tokens, undefined, row.timestamp_ms);
-        row.cost_usd = estimate.costUsd;
-        row.cache_saved_usd = estimate.cacheSavedUsd;
+        };
+        // Only correct exact matches to the old rate, without rewriting SQLite.
+        const legacy = missing ? null : calculateUsageCost(
+          row.raw_model, tokens, row.context_tokens, LEGACY_CARBON_PRICING, row.timestamp_ms,
+        );
+        if (!legacy || (legacy.costUsd === row.cost_usd && legacy.cacheSavedUsd === row.cache_saved_usd)) {
+          const estimate = calculateUsageCost(row.raw_model, tokens, row.context_tokens, undefined, row.timestamp_ms);
+          row.cost_usd = estimate.costUsd;
+          row.cache_saved_usd = estimate.cacheSavedUsd;
+        }
       }
       const outTokens = row.output_thinking + row.output_reply;
       const rowTotal = row.input_uncached + row.cache_read + row.cache_write + outTokens;
@@ -216,7 +223,7 @@ export class UsageLedger {
       if (row.environment === 'ssh') sshTokens += rowTotal;
       else localTokens += rowTotal;
 
-      const modelKey = fold ? row.folded_model : row.raw_model;
+      const modelKey = fold ? family : row.raw_model;
       const m = modelMap.get(modelKey) ?? {
         requests: 0,
         totalTokens: 0,
