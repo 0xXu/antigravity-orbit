@@ -14,6 +14,7 @@ import {
   type UsageRecordInput,
   type VisualBudgetMode,
 } from '@antigravity-orbit/shared';
+import corePackage from '../package.json' with { type: 'json' };
 import { ConfigStore } from './config/store.js';
 import { LocalIpcServer } from './ipc/server.js';
 import { resolvePaths } from './platform/paths.js';
@@ -50,7 +51,7 @@ import {
   probeTargetLiveTelemetry,
 } from './telemetry/collector.js';
 
-const APP_VERSION = '0.1.10';
+const APP_VERSION = corePackage.version;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 

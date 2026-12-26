@@ -66,6 +66,20 @@ async function waitForFile(filePath, timeoutMs = 5000) {
 }
 
 describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
+  it('keeps the workspace, installers and bundled channels on the same version', () => {
+    const readJson = (file) => JSON.parse(fs.readFileSync(path.resolve(ROOT_DIR, file), 'utf8'));
+    const { version, workspaces } = readJson('package.json');
+    const lock = readJson('package-lock.json');
+    assert.equal(lock.version, version);
+    assert.equal(lock.packages[''].version, version);
+    for (const workspace of workspaces) {
+      assert.equal(readJson(path.join(workspace, 'package.json')).version, version, workspace);
+      assert.equal(lock.packages[workspace].version, version, `${workspace} lockfile`);
+    }
+    assert.equal(readJson('packages/desktop/src-tauri/tauri.conf.json').version, version);
+    assert.equal(readJson(path.join(CHANNELS_DIR, 'manifest.json')).version, version);
+  });
+
   it('locates the Windows desktop next to a relocated Tauri resources directory', {
     skip: process.platform !== 'win32',
   }, async () => {
@@ -83,12 +97,16 @@ describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
     }
   });
 
-  it('boots daemon.mjs from Tauri resources, serves IPC methods, persists config/usage, and exits cleanly', async () => {
+  it('boots the standalone daemon outside the workspace, serves IPC, persists config/usage, and exits cleanly', async () => {
     assert.ok(fs.existsSync(DAEMON_BUNDLE), `Expected bundled daemon at ${DAEMON_BUNDLE}`);
     assert.ok(fs.existsSync(path.join(CHANNELS_DIR, 'manifest.json')), 'Expected bundled channels manifest');
 
     const tmpStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antigravity-orbit-e2e-'));
-    const child = spawn(process.execPath, [DAEMON_BUNDLE], {
+    const standalone = path.join(tmpStateDir, 'daemon.mjs');
+    fs.copyFileSync(DAEMON_BUNDLE, standalone);
+    // Node resolves symlinks in import.meta.url (including macOS /var).
+    const child = spawn(process.execPath, [fs.realpathSync(standalone)], {
+      cwd: tmpStateDir,
       env: {
         ...process.env,
         ANTIGRAVITY_ORBIT_STATE_DIR: tmpStateDir,
