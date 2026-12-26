@@ -11,20 +11,39 @@ $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $root 'webview'
 $env:LOCALAPPDATA = Join-Path $root 'local'
 $sessionPath = Join-Path $env:ANTIGRAVITY_ORBIT_STATE_DIR 'ipc-session.json'
 
+# MainWindowHandle can pick Tao's visible zero-sized event window instead
+# of the hidden webview. Track the actual console HWND across both checks.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class OrbitWindow {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindow(IntPtr className, string title);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hwnd);
+}
+'@
+
 function Wait-OrbitWindow([bool]$visible) {
     $deadline = [datetime]::UtcNow.AddSeconds(30)
     do {
         $desktop.Refresh()
         if ($desktop.HasExited) { throw "Desktop exited with code $($desktop.ExitCode)" }
         $ready = Test-Path -LiteralPath $sessionPath
-        $shown = $desktop.MainWindowHandle -ne [IntPtr]::Zero
-        if ($ready -and $shown -eq $visible) {
-            $instances = @(Get-Process -Name 'antigravity-orbit-desktop' | Where-Object { $_.Path -eq $exe })
-            if ($instances.Count -eq 1 -and $instances[0].Id -eq $desktop.Id) { return }
+        $handle = [OrbitWindow]::FindWindow([IntPtr]::Zero, 'Antigravity Orbit')
+        [uint32]$ownerId = 0
+        [void][OrbitWindow]::GetWindowThreadProcessId($handle, [ref]$ownerId)
+        $shown = [OrbitWindow]::IsWindowVisible($handle)
+        $instances = @(Get-Process -Name 'antigravity-orbit-desktop' | Where-Object { $_.Path -eq $exe })
+        if ($ready -and $ownerId -eq $desktop.Id -and $shown -eq $visible -and $instances.Count -eq 1) {
+            Write-Host "PID $ownerId console HWND $handle visible=$shown"
+            return $handle
         }
         Start-Sleep -Milliseconds 200
     } while ([datetime]::UtcNow -lt $deadline)
-    throw "Expected a single window with visible=$visible. IPC ready=$ready, visible=$shown, instances=$($instances.Count)"
+    throw "Expected PID $($desktop.Id) visible=$visible. IPC ready=$ready, HWND=$handle, owner=$ownerId, visible=$shown, instances=$($instances.Count)"
 }
 
 try {
@@ -34,7 +53,7 @@ try {
     Get-ChildItem -LiteralPath (Join-Path $tauri 'target/debug') -Filter '*.dll' | Copy-Item -Destination $root
     Copy-Item -LiteralPath (Join-Path $tauri 'resources') -Destination $root -Recurse
     $desktop = Start-Process -FilePath $exe -ArgumentList '--hidden' -WorkingDirectory $root -NoNewWindow -PassThru
-    Wait-OrbitWindow $false
+    $hiddenWindow = Wait-OrbitWindow $false
 
     $session = Get-Content -Raw -LiteralPath $sessionPath | ConvertFrom-Json
     $name = $session.endpoint.Substring('\\.\pipe\'.Length)
@@ -51,7 +70,8 @@ try {
     } while ($reply.type -eq 'event')
     if ($reply.id -ne 'wake' -or -not $reply.ok) { throw 'Core rejected console.open' }
 
-    Wait-OrbitWindow $true
+    $restoredWindow = Wait-OrbitWindow $true
+    if ($restoredWindow -ne $hiddenWindow) { throw 'The original console window was replaced' }
     Write-Host "console.open restored the original hidden window in PID $($desktop.Id) without a duplicate."
 } finally {
     if ($pipe) { $pipe.Dispose() }
