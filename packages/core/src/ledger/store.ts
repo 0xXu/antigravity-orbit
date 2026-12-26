@@ -11,16 +11,22 @@ import type {
 import { ensurePrivateDir } from '../platform/paths.js';
 import { calculateUsageCost, foldModelFamily, LEGACY_CARBON_PRICING } from './pricing.js';
 
+function hasNoTokens(tokens: TokenUsageTuple): boolean {
+  return tokens.inputUncached === 0 && tokens.cacheRead === 0 && tokens.cacheWrite === 0 &&
+    tokens.outputThinking === 0 && tokens.outputReply === 0;
+}
+
 // A context size can appear before a turn has any measured usage.
 export function isEmptyUsage(tokens: TokenUsageTuple, durationMs: number, ttftMs?: number | null): boolean {
-  return tokens.inputUncached === 0 && tokens.cacheRead === 0 && tokens.cacheWrite === 0 &&
-    tokens.outputThinking === 0 && tokens.outputReply === 0 && durationMs === 0 && (ttftMs ?? 0) === 0;
+  return hasNoTokens(tokens) && durationMs === 0 && (ttftMs ?? 0) === 0;
 }
 
 // Apply the same rule to historical data, preserving any recorded monetary value.
-const EMPTY_ROW = `input_uncached = 0 AND cache_read = 0 AND cache_write = 0
-  AND output_thinking = 0 AND output_reply = 0 AND duration_ms = 0 AND COALESCE(ttft_ms, 0) = 0
+const UNMETERED_ROW = `input_uncached = 0 AND cache_read = 0 AND cache_write = 0
+  AND output_thinking = 0 AND output_reply = 0
   AND cost_usd = 0 AND cache_saved_usd = 0`;
+const NO_TIMING = 'duration_ms = 0 AND COALESCE(ttft_ms, 0) = 0';
+const EMPTY_ROW = `${UNMETERED_ROW} AND ${NO_TIMING}`;
 
 interface LedgerRow {
   raw_model: string;
@@ -94,15 +100,16 @@ export class UsageLedger {
         timestamp_ms = excluded.timestamp_ms, day_key = excluded.day_key, context_tokens = excluded.context_tokens,
         input_uncached = excluded.input_uncached, cache_read = excluded.cache_read, cache_write = excluded.cache_write,
         output_thinking = excluded.output_thinking, output_reply = excluded.output_reply,
-        duration_ms = excluded.duration_ms, ttft_ms = excluded.ttft_ms,
+        duration_ms = COALESCE(NULLIF(excluded.duration_ms, 0), duration_ms),
+        ttft_ms = COALESCE(NULLIF(excluded.ttft_ms, 0), ttft_ms, excluded.ttft_ms),
         cost_usd = excluded.cost_usd, cache_saved_usd = excluded.cache_saved_usd
-      WHERE ${EMPTY_ROW}
+      WHERE ${UNMETERED_ROW} AND ((${NO_TIMING}) OR ?)
     `);
   }
 
   /**
-   * Keep the first real observation per execution across polls and fork-clones.
-   * Only older daemons' empty placeholders can be filled by a later observation.
+   * A legacy placeholder can receive timing, then tokens. Once tokens or a
+   * charge exist, repeated polls and fork-clones cannot overwrite the row.
    */
   record(input: UsageRecordInput): boolean {
     if (isEmptyUsage(input.tokens, input.durationMs, input.ttftMs)) return false;
@@ -136,6 +143,7 @@ export class UsageLedger {
       input.ttftMs ?? null,
       costUsd,
       cacheSavedUsd,
+      Number(!hasNoTokens(input.tokens)),
     );
 
     const inserted = Number(info.changes) > 0;

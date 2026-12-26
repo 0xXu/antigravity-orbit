@@ -104,8 +104,9 @@ describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
     const tmpStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'antigravity-orbit-e2e-'));
     const standalone = path.join(tmpStateDir, 'daemon.mjs');
     fs.copyFileSync(DAEMON_BUNDLE, standalone);
-    // Node resolves symlinks in import.meta.url (including macOS /var).
-    const child = spawn(process.execPath, [fs.realpathSync(standalone)], {
+    const entry = process.platform === 'win32' ? standalone : path.join(tmpStateDir, 'linked.mjs');
+    if (entry !== standalone) fs.symlinkSync(standalone, entry);
+    const child = spawn(process.execPath, [entry], {
       cwd: tmpStateDir,
       env: {
         ...process.env,

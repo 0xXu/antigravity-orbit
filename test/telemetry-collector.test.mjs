@@ -14,13 +14,17 @@ import {
 } from '../packages/core/dist/main.js';
 
 async function probeRenderer(...values) {
+  return probeRendererAt('/', ...values);
+}
+
+async function probeRendererAt(pathname, ...values) {
   const tree = values.reduceRight((child, value) => ({ memoizedProps: { value }, child }), null);
   const result = await runInNewContext(buildLiveTelemetryProbeExpression(), {
     document: {
       getElementById: () => ({ __reactContainer$test: tree }),
       querySelector: () => null,
     },
-    location: { pathname: '/' },
+    location: { pathname },
   });
   return JSON.parse(result);
 }
@@ -306,6 +310,30 @@ describe('core/telemetry: collector normalization and UsageLedger ingestion', ()
     assert.equal(accountQuota?.models?.[0]?.effectiveRemainingFraction, 0.7);
   });
 
+  it('keeps aggregate-only outputs when the renderer defaults split counters to zero', async (t) => {
+    const ledger = new UsageLedger(':memory:');
+    t.after(() => ledger.close());
+    const usages = [
+      { outputTokens: 100, responseOutputTokens: 0, thinkingOutputTokens: 0 },
+      { outputTokens: 80, responseOutputTokens: 60, thinkingOutputTokens: 20 },
+      { outputTokens: 50, thinkingOutputTokens: 10 },
+      { outputTokens: 0, responseOutputTokens: 30, thinkingOutputTokens: 5 },
+    ];
+    const probe = await probeRendererAt('/c/74b3ede6-5cbb-4d23-a687-aa5ee776bb1c', {
+      getUserStatus: () => ({}),
+      getCascadeTrajectory: () => ({
+        trajectory: { generatorMetadata: usages.map(usage => ({ chatModel: { usage } })) },
+      }),
+    });
+    assert.deepEqual(probe.generatorUsages.map(g => [g.outputThinking, g.outputReply]), [
+      [0, 100], [20, 60], [10, 40], [5, 30],
+    ]);
+    const { hud } = buildQuotaAndHudFromProbe(probe, { environment: 'local', ledger });
+    assert.equal(hud.turns, 4);
+    assert.equal(hud.totalTokens, 265);
+    assert.equal(ledger.summarize().totalTokens, 265);
+  });
+
   it('ignores context-only samples without losing the conversation context or a later completed turn', (t) => {
     const ledger = new UsageLedger(':memory:');
     t.after(() => ledger.close());
@@ -321,11 +349,17 @@ describe('core/telemetry: collector normalization and UsageLedger ingestion', ()
     }, { environment: 'local', ledger }).hud;
 
     observe('another-session', [complete]);
-    const pending = observe('current', [sample]);
-    assert.equal(pending.turns, 0);
-    assert.equal(pending.totalTokens, 0);
-    assert.equal(pending.cacheHitRate, 0);
-    assert.equal(pending.contextUsed, sample.contextTokens);
+    const overview = observe(null, []);
+    assert.equal(overview.turns, 1);
+    assert.equal(overview.totalTokens, 1050);
+    assert.equal(overview.cacheHitRate, 1);
+    for (const usages of [[], [sample]]) {
+      const pending = observe('current', usages);
+      assert.equal(pending.turns, 0);
+      assert.equal(pending.totalTokens, 0);
+      assert.equal(pending.cacheHitRate, 0);
+      assert.equal(pending.contextUsed, sample.contextTokens);
+    }
     assert.equal(ledger.summarize().totalRequests, 1);
     const live = observe('current', [complete, { ...sample, index: 1 }]);
     assert.equal(live.turns, 1);

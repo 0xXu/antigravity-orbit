@@ -4,22 +4,23 @@ const THINKING_LEVEL = '(?:low|medium|med|high|xhigh|max|minimal|tiered|thinking
 const THINKING_SUFFIX_RE = new RegExp(String.raw`(?:[ _-]${THINKING_LEVEL}|[-_]?\(\s*${THINKING_LEVEL}\s*\))$`);
 
 export function foldModelFamily(rawModel: string): string {
-  return resolveFamily(rawModel, MODEL_FAMILIES);
+  return resolveFamily(rawModel, MODEL_FAMILIES) ?? rawModel.trim().toLowerCase();
 }
 
-function resolveFamily(rawModel: string, families: ReadonlyMap<string, string | null>): string {
+function resolveFamily(rawModel: string, families: ReadonlyMap<string, string | null>): string | null {
   let current = rawModel.trim().toLowerCase();
-  // UI labels use "(Low)" where model IDs use "-low". Keep other qualifiers.
-  while (THINKING_SUFFIX_RE.test(current)) {
+  let id = current.replace(/[\s_]+/g, '-');
+  // A catalog ID can itself end with an effort word (e.g. "Max").
+  while (!families.has(id) && THINKING_SUFFIX_RE.test(current)) {
     current = current.replace(THINKING_SUFFIX_RE, '').trimEnd();
+    id = current.replace(/[\s_]+/g, '-');
   }
   if (!current) return 'unknown';
-  const id = current.replace(/[\s_]+/g, '-');
   // Prefer the longest matching ID and preserve variant suffixes (e.g. "-preview").
   for (let end = id.length; end > 0; end = id.lastIndexOf('-', end - 1)) {
     const prefix = id.slice(0, end);
     const family = families.get(prefix);
-    if (family !== undefined) return family === null ? current : family + id.slice(end);
+    if (family !== undefined) return family === null ? null : family + id.slice(end);
   }
   return current;
 }
@@ -249,7 +250,8 @@ export function calculateUsageCost(
 ): CostBreakdown {
   const families = catalog === DEFAULT_PRICING_CATALOG ? MODEL_FAMILIES
     : catalog === LEGACY_CARBON_PRICING ? LEGACY_FAMILIES : indexFamilies(catalog);
-  const folded = resolveFamily(rawModel, families).replace(/[ _]+/g, '-');
+  const folded = resolveFamily(rawModel, families)?.replace(/[ _]+/g, '-');
+  if (!folded) return { costUsd: 0, cacheSavedUsd: 0, matchedModel: null };
   // Use the earliest known estimate for records predating the catalog.
   let entry: ModelPricingEntry | undefined;
   for (const item of catalog) {

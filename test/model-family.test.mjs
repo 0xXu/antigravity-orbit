@@ -49,5 +49,10 @@ it('derives short names from the supplied catalog without guessing across genera
   assert.equal(match([first, first]), first.baseModel);
   const ambiguous = [first, entry('example-8-fast')];
   assert.equal(match(ambiguous), null);
+  assert.equal(match([...ambiguous, entry('example')]), null);
   assert.equal(match([...ambiguous, entry('example-fast')]), 'example-fast');
+  const variants = [entry('example-fast'), entry('example-fast-max')];
+  for (const name of ['example-fast-max', 'Example Fast Max', 'Example Fast Max (High)']) {
+    assert.equal(calculateUsageCost(name, tokens, 20, variants).matchedModel, 'example-fast-max', name);
+  }
 });

@@ -379,9 +379,11 @@ export function buildLiveTelemetryProbeExpression(
             const cacheWrite = Math.max(0, Number(u.cacheWriteTokens || 0));
             const outTotal = Math.max(0, Number(u.outputTokens || 0));
             const outThink = Math.max(0, Number(u.thinkingOutputTokens || 0));
-            const outReply = u.responseOutputTokens !== undefined
-              ? Math.max(0, Number(u.responseOutputTokens || 0))
-              : Math.max(0, outTotal - outThink);
+            const reportedReply = Math.max(0, Number(u.responseOutputTokens || 0));
+            // Some clients populate both split counters with zero when only the total is available.
+            const outReply = u.responseOutputTokens === undefined || (reportedReply === 0 && outThink === 0)
+              ? Math.max(0, outTotal - outThink)
+              : reportedReply;
             const csm = cm.chatStartMetadata;
             const createdIso = tsIso(csm && csm.createdAt);
             const tsMs = createdIso ? Date.parse(createdIso) : Date.now();
@@ -557,9 +559,9 @@ export function buildQuotaAndHudFromProbe(
       : null;
 
   const ledgerSummary = opts.ledger?.summarize({ accountEmail: email, foldThinkingLevels: true });
-  // If a trajectory only has placeholders, its measured usage is zero. Do
-  // not fill it with totals from unrelated conversations on this account.
-  const fallback = probe.generatorUsages.length === 0 ? ledgerSummary : undefined;
+  // An active conversation may not have a usage object yet. Keep its turn
+  // metrics separate from the account totals shown outside a conversation.
+  const fallback = !probe.activeCid && probe.generatorUsages.length === 0 ? ledgerSummary : undefined;
   const avgTps =
     totalStreamMs > 0
       ? Number(((totalOutputTokens / totalStreamMs) * 1000).toFixed(1))
