@@ -797,6 +797,18 @@ export * from './maintenance/cleaner.js';
 export * from './services/updater.js';
 
 if (import.meta.main) {
+  // Last resort for detached work during a reload or disconnect. Leave startup
+  // failures and uncaught exceptions fatal. Rejection payloads may contain
+  // private page data, so report only the number observed in this turn.
+  let pendingRejections = 0;
+  process.on('unhandledRejection', () => {
+    if (++pendingRejections > 1) return;
+    setImmediate(() => {
+      console.warn('Core continuing after %d unhandled promise rejection(s)', pendingRejections);
+      pendingRejections = 0;
+    });
+  });
+
   const daemon = new AntigravityOrbitDaemon();
   const shutdown = () => {
     void daemon.stop().finally(() => process.exit(0));

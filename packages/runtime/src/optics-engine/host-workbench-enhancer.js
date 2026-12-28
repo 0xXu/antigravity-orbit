@@ -13,6 +13,8 @@
   const MIN_CODE_FOLD_LINES = 48;
   const SONAR_DURATION_MS = 720;
   const OUTLINE_HIDE_DELAY_MS = 220;
+  const OUTLINE_CACHE_LIMIT = 30;
+  const OUTLINE_JUMP_REFRESH_MS = [180, 520];
 
   function markNoTr(e) {
     if (e && e.setAttribute) {
@@ -44,6 +46,10 @@
     de: 'Einklappen|Ausklappen|Z|Gliederung| Runden|Schritte einklappen|Eingeklappt ||Bereinigt|Prompts filtern...|Keine Treffer|Kapitel|Prompts',
   };
   const UI_STRINGS = {};
+  const TURN_PLACEHOLDERS = {
+    'zh-CN': '第 % 轮（点击定位）', 'zh-TW': '第 % 輪（點擊定位）', en: 'Jump to turn %',
+    ja: 'ターン % に移動', ko: '%번째 턴으로 이동', es: 'Ir al turno %', fr: 'Aller au tour %', de: 'Zu Runde % springen',
+  };
   for (const k in UI_RAW) {
     const a = UI_RAW[k].split('|');
     UI_STRINGS[k] = {
@@ -56,6 +62,7 @@
       searchPlaceholder: a[9],
       emptyMatch: a[10],
       chapterBadge: a[11],
+      jumpToTurn: (n) => TURN_PLACEHOLDERS[k].replace('%', n),
     };
   }
   UI_STRINGS.zh = UI_STRINGS['zh-CN'];
@@ -333,6 +340,10 @@
     let lastOutlineActiveIdx = -1;
     let activeOutlineBtn = null;
     const outlineItemBtnByIdx = new Map();
+    const outlineTitles = new Map();
+    const seenPrompts = new WeakMap();
+    const jumpRefreshTimers = new Set();
+    let jumpSourceTurn = 0;
     let lastCascadeId = '';
     let hideOutlineTimer = 0;
     let foldFeedbackTimer = 0;
@@ -1088,18 +1099,20 @@
       const raw = String(contentEl.textContent || '')
         .replace(/\s+/g, ' ')
         .trim();
-      return raw.length > 68 ? `${raw.slice(0, 66)}…` : raw || '(Prompt)';
+      return raw.length > 68 ? `${raw.slice(0, 66)}…` : raw;
     }
 
     function parseTurnDotMeta(dot) {
+      const index = ga(dot, 'data-turn-index') ?? ga(dot, 'data-index');
       const aria = String(ga(dot, 'aria-label') || '');
-      const m = aria.match(/(\d+)\s*(?:of|\/)\s*(\d+)/i);
-      if (m) return { turn: parseInt(m[1], 10) || 0, total: parseInt(m[2], 10) || 0 };
       const tail = aria.match(/(?:of|\/)\s*(\d+)/i);
       const lead = aria.match(/(\d+)/);
+      // In a collapsed chapter the largest native index is a lower bound
+      // on the conversation length, even when the rail omits its total.
+      const indexedTurn = /^\d+$/.test(index) ? Number(index) + 1 : 0;
       return {
-        turn: lead ? parseInt(lead[1], 10) || 0 : 0,
-        total: tail ? parseInt(tail[1], 10) || 0 : 0,
+        turn: indexedTurn || Number(lead?.[1]) || 0,
+        total: Math.max(indexedTurn, Number(tail?.[1]) || 0),
       };
     }
 
@@ -1123,41 +1136,133 @@
       return false;
     }
 
-    function collectOutlineModel(navRail) {
+    function conversationTitles(id) {
+      // Only keep text snippets, never detached host elements or anonymous conversations.
+      if (!id) return new Map();
+      const titles = outlineTitles.get(id) || new Map();
+      outlineTitles.delete(id);
+      outlineTitles.set(id, titles);
+      if (outlineTitles.size > OUTLINE_CACHE_LIMIT) outlineTitles.delete(outlineTitles.keys().next().value);
+      return titles;
+    }
+
+    function collectOutlineModel(navRail, cacheOnly = false) {
       const conv = cl(navRail, S_CV) || findPrimaryConvView();
-      const chapters = navRail
-        ? Array.from(qa(navRail, S_NG)).map((btn) => ({
-            btn,
-            label: String(ga(btn, 'aria-label') || ga(btn, 'data-group-key') || '').trim(),
-          }))
-        : [];
-      const dots = navRail ? Array.from(qa(navRail, S_NT)) : [],
-        pd = dots.map(parseTurnDotMeta);
-      let total = 0,
-        actTurn = 0;
-      for (let i = 0; i < dots.length; i++) {
-        if (pd[i].total > total) total = pd[i].total;
-        if (!actTurn && pd[i].turn > 0 && isTurnDotActive(dots[i])) actTurn = pd[i].turn;
+      const id = readCurrentCascadeId(conv);
+      if (cacheOnly && !id) return;
+      let changed = false;
+      const steps = [];
+      for (const el of getMountedUserTurns(conv)) {
+        const index = ga(el, 'data-turn-index') ?? ga(cl(el, '[data-turn-index]'), 'data-turn-index');
+        const text = extractPromptSnippet(el);
+        const prev = seenPrompts.get(el);
+        // The view ID can change one render before React replaces its messages.
+        // Never transfer an unchanged prompt to another conversation.
+        if (prev?.id && prev.id !== id && prev.text === text) continue;
+        const same = prev && prev.id === id && prev.index === index && prev.text === text;
+        if (!same) changed = true;
+        steps.push({ el, index, text, previousTurn: same ? prev.turnNum : 0 });
       }
-      const steps = getMountedUserTurns(conv);
-      if (!total) total = steps.length;
-      const vr = findScrollViewport(conv)?.getBoundingClientRect?.(),
-        midY = vr && vr.height > 0 ? vr.top + vr.height * 0.35 : 240;
+      // Streaming updates usually leave all prompts untouched. Avoid a rail scan
+      // and layout reads on those updates while the popover is closed.
+      if (cacheOnly && !changed) return;
+      const dots = Array.from(qa(navRail, S_NT));
+      const titles = conversationTitles(id);
+      const turns = new Map();
+      let total = Math.max(dots.length, steps.length, Number(ga(navRail, 'data-turn-count')) || 0), active = 0;
+      // The rail survives virtualization. Never create rows solely from a reported total:
+      // every entry must have a native jump target or a mounted prompt.
+      const metadata = dots.map(parseTurnDotMeta);
+      for (const { total: count } of metadata) total = Math.max(total, count);
+      const numbered = metadata.every(({ turn }) => turn > 0 && turn <= total)
+        && new Set(metadata.map(({ turn }) => turn)).size === dots.length;
+      dots.forEach((dot, i) => {
+        const turnNum = numbered ? metadata[i].turn : i + 1;
+        if (isTurnDotActive(dot)) active = turnNum;
+        turns.set(turnNum, { turnNum, dot });
+      });
+      // Scheduled refreshes are probes, not proof that a slow host has finished
+      // navigating. Wait for the rail to actually leave the previous selection.
+      const selectedTurn = active;
+      if (!dots.length || (selectedTurn && selectedTurn !== jumpSourceTurn)) jumpSourceTurn = 0;
+
+      const viewport = findScrollViewport(conv);
+      const vr = viewport?.getBoundingClientRect?.();
       let actIdx = steps.length - 1;
-      for (let i = 0; i < steps.length; i++) {
-        const r = steps[i].getBoundingClientRect?.();
-        if (r && r.top <= midY) actIdx = i;
+      if (vr?.height && active !== total) {
+        const top = vr.top + (parseFloat(win?.getComputedStyle?.(viewport)?.scrollPaddingTop) || 0);
+        const visible = steps.findIndex(({ el }) => (cl(el, 'section') || el).getBoundingClientRect?.().bottom > top);
+        if (visible >= 0) actIdx = visible;
       }
-      const exact = steps.length > 0 && pd.length === steps.length && pd.every((d) => d.turn > 0);
-      let start = Math.max(1, total - steps.length + 1);
-      if (!exact && actTurn > 0 && actIdx >= 0 && steps.length > 0) start = Math.max(1, Math.min(start, actTurn - actIdx));
-      const items = steps.map((el, i) => ({
-        el,
-        turnNum: exact ? pd[i].turn : start + i,
-        text: extractPromptSnippet(el),
-        active: i === actIdx,
+      // The host exposes a step index that counts actions too, not user turns.
+      // Align the contiguous mounted slice with the active rail dot instead.
+      const tail = total - steps.length + 1;
+      const start = active ? Math.max(1, Math.min(tail, active - actIdx)) : tail;
+      steps.forEach(({ el, index, text, previousTurn }, i) => {
+        const explicit = /^\d+$/.test(index) ? Number(index) + 1 : 0;
+        // A native jump can select the new dot before the old slice unmounts.
+        const retained = total > steps.length && previousTurn <= total ? previousTurn : 0;
+        // The opposite order is possible too. Wait for the destination dot
+        // before attributing a new, unnumbered slice to the selected turn.
+        if (!explicit && !retained && jumpSourceTurn) return;
+        const turnNum = explicit || retained || start + i;
+        seenPrompts.set(el, { id, index, text, turnNum });
+        const item = turns.get(turnNum) || { turnNum };
+        if (text) titles.set(turnNum, text);
+        // A position estimated from the viewport is suitable for an initial
+        // snippet, but prefer the host's exact jump over a guessed DOM target.
+        if (explicit || !item.dot || total === steps.length) item.el = el;
+        if (!active && i === actIdx) active = turnNum;
+        turns.set(turnNum, item);
+      });
+      if (cacheOnly) return;
+      const chapters = Array.from(qa(navRail, S_NG)).map(btn => ({
+        btn,
+        label: String(ga(btn, 'aria-label') || ga(btn, 'data-group-key') || '').trim(),
       }));
-      return { totalTurns: Math.max(total, items.length), chapters, items };
+      const ui = getStrings();
+      const items = Array.from(turns.values()).sort((a, b) => a.turnNum - b.turnNum);
+      for (const item of items) {
+        item.text = titles.get(item.turnNum) || ui.jumpToTurn(item.turnNum);
+        item.active = item.turnNum === active;
+      }
+      return { totalTurns: Math.max(total, items.length), selectedTurn, chapters, items };
+    }
+
+    function cancelJumpRefresh() {
+      for (const timer of jumpRefreshTimers) clearTimeout(timer);
+      jumpRefreshTimers.clear();
+      jumpSourceTurn = 0;
+    }
+
+    function jumpToOutlineTarget({ turnNum, chapter }) {
+      const rail = activeNavRail;
+      if (isDead() || !rail || rail.isConnected === false || syncCascadeChange()) return;
+      // React may recycle either the prompt or the native button between renders.
+      const model = collectOutlineModel(rail);
+      const item = turnNum ? model.items.find(it => it.turnNum === turnNum) : model.chapters[chapter];
+      const target = item?.dot || item?.btn;
+      cancelJumpRefresh();
+      if (item?.el) {
+        scrollElementToTopInViewport(item.el);
+        pulseSonarOnElement(item.el);
+      } else if (target?.click) {
+        const id = lastCascadeId;
+        if (item.dot && item.turnNum !== model.selectedTurn) jumpSourceTurn = model.selectedTurn;
+        target.click();
+        // The native scroll and prompt text can land in different renders.
+        for (const delay of OUTLINE_JUMP_REFRESH_MS) {
+          const timer = setTimeout(() => {
+            jumpRefreshTimers.delete(timer);
+            if (!isDead() && rail === activeNavRail && rail.isConnected !== false && id === readCurrentCascadeId()) {
+              if (outlineOpen) renderOutlineListOnly();
+              else collectOutlineModel(rail, true);
+            }
+          }, delay);
+          jumpRefreshTimers.add(timer);
+        }
+      } else return;
+      stats.jumpCount++;
     }
 
     function cancelHideOutlineTimer() {
@@ -1248,15 +1353,18 @@
         ga(cv, 'data-cascade-id') ||
         ga(cl(cv, '[data-cascade-id]'), 'data-cascade-id') ||
         ga(qs(cv, '[data-cascade-id]'), 'data-cascade-id') ||
-        ga(qs(doc, '[data-cascade-id]'), 'data-cascade-id') ||
         '';
-      return String(id).trim();
+      const key = String(id).trim();
+      if (key && key !== 'conversation') return key;
+      if (findAllConvViews().length > 1) return '';
+      return win?.location?.pathname?.match(/\/c\/([^/]+)/)?.[1] || '';
     }
 
     function syncCascadeChange(closeIfOpen = true) {
       const nextCid = readCurrentCascadeId();
       if (nextCid === lastCascadeId) return false;
       const hadPrev = Boolean(lastCascadeId);
+      cancelJumpRefresh();
       lastCascadeId = nextCid;
       if (!hadPrev && !nextCid) return false;
       lastOutlineStructSig = '';
@@ -1285,10 +1393,6 @@
       }
       const nextStructSig = structParts.join('\x1f');
       if (!forceRebuild && !cascadeChanged && nextStructSig === lastOutlineStructSig && outlineListEl.firstChild) {
-        for (let i = 0; i < model.items.length; i++) {
-          const btn = outlineItemBtnByIdx.get(i);
-          if (btn) btn.__agTurnEl = model.items[i].el;
-        }
         if (activeIdx !== lastOutlineActiveIdx) {
           const nextBtn = activeIdx >= 0 ? outlineItemBtnByIdx.get(activeIdx) || null : null;
           mut(() => {
@@ -1323,9 +1427,7 @@
           row.addEventListener('click', (ev) => {
             ev?.preventDefault?.();
             ev?.stopPropagation?.();
-            try {
-              ch.btn.click?.();
-            } catch {}
+            jumpToOutlineTarget({ chapter: i });
           });
           outlineListEl.appendChild(row);
           renderedCount++;
@@ -1344,7 +1446,6 @@
           row.type = 'button';
           sa(row, 'data-no-press-spring', '1');
           sa(row, 'data-turn-num', it.turnNum);
-          row.__agTurnEl = it.el;
           if (it.active) {
             sa(row, 'data-active', '1');
             activeOutlineBtn = row;
@@ -1353,10 +1454,7 @@
           row.addEventListener('click', (ev) => {
             ev?.preventDefault?.();
             ev?.stopPropagation?.();
-            const targetEl = row.__agTurnEl || it.el;
-            scrollElementToTopInViewport(targetEl);
-            pulseSonarOnElement(targetEl);
-            stats.jumpCount++;
+            jumpToOutlineTarget({ turnNum: Number(ga(row, 'data-turn-num')) });
           });
           outlineListEl.appendChild(row);
           renderedCount++;
@@ -1417,6 +1515,7 @@
       const PASSIVE_OPT = { passive: true };
       for (let i = 0; i < rails.length; i++) {
         const rail = rails[i];
+        if (!outlineOpen && isFormalConv(cl(rail, S_CV))) collectOutlineModel(rail, true);
         if (boundNavRails.has(rail) || typeof rail.addEventListener !== 'function') continue;
         boundNavRails.add(rail);
         let trigBtn = qs(rail, S_TRIG) || null;
@@ -2021,6 +2120,8 @@
     function destroy() {
       if (localDestroyed) return;
       localDestroyed = true;
+      cancelJumpRefresh();
+      outlineTitles.clear();
       cancelFoldRaf();
       cancelHideOutlineTimer();
       cancelScrollGlide();

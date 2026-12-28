@@ -71,6 +71,10 @@ Powered by a pure WebGL2 real-time optics renderer with automatic 0fps window-bl
 
 The composer toolbar shows throughput, cache hit rate, and context usage. Switch between Hybrid, Capsules, and Vial in the Appearance & Visual Lab. The liquid level tracks the fraction of context used and updates without animation in Silent Eco or when reduced motion is enabled. Click the HUD to see 5-hour and weekly quotas or open the console. On Windows, this restores the existing window from the tray.
 
+At viewport widths of 720 pixels or less, the HUD collapses to a context ring. Widening the window restores your selected style. Click the ring to open the quota panel, scroll within it if space is tight, and press Esc to close it.
+
+In long conversations the prompt outline follows the turns available in the host's navigation rail. Select a numbered placeholder to jump to that turn and load its title. Titles are cached in memory per conversation. When the host provides no navigation dots, the outline still lists loaded prompts.
+
 <p align="center">
   <img src="docs/assets/screenshots/hud-and-workbench.webp" width="100%" alt="Inline Hybrid HUD, Safe Inline Diff, and Multi-Account WAL Center Preview" />
 </p>

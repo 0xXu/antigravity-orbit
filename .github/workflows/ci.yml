@@ -31,6 +31,8 @@ jobs:
         run: npm ci
 
       - name: Run full verification
+        env:
+          CHROME_BIN: google-chrome
         run: npm run verify
 
   tauri-check:

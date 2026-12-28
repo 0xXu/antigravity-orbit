@@ -7,6 +7,7 @@ import type {
 import { LiquidVialCanvas } from './vial-canvas.js';
 
 const HUD_HOST_ID = 'antigravity-orbit-hybrid-hud-host';
+const COMPACT_VIEWPORT_PX = 720;
 const LARGE_CIRCUMFERENCE = 2 * Math.PI * 18.5; // ~116.24
 const MINI_CIRCUMFERENCE = 2 * Math.PI * 7.5; // ~47.12
 
@@ -173,6 +174,8 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
       } else {
         target.parent.appendChild(this.host);
       }
+      // Reparenting removes an open native popover from the top layer.
+      if (this.popoverOpen) this.syncPopover();
     }
   }
 
@@ -310,22 +313,47 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
         #ao-vial, :host([data-hud-style="vial"]) .mini-ring { display: none; }
         :host([data-hud-style="vial"]) #ao-vial { display: block; }
 
-        /* Redesigned Scheme B Popover */
+        :host([data-compact="true"]) .trigger-pill {
+          width: 28px;
+          height: 28px;
+          padding: 0;
+          border-radius: 50%;
+          justify-content: center;
+        }
+        :host([data-compact="true"]) .trigger-pill > :not(.pill-ctx),
+        :host([data-compact="true"]) #ao-pill-ctx,
+        :host([data-compact="true"]) #ao-vial { display: none; }
+        :host([data-compact="true"]) .mini-ring { display: block; }
+
+        /* Use the viewport as the containing block even inside a clipped toolbar. */
         .popover {
-          position: absolute;
-          bottom: calc(100% + 10px);
-          right: 0;
+          --edge: 12px;
+          --panel-width: min(408px, 100% - 2 * var(--edge));
+          --offset: calc(var(--anchor-gap, 0px) + var(--edge));
+          position: fixed;
+          inset: auto;
+          margin: 0;
+          padding: 0;
+          bottom: var(--offset);
+          right: clamp(var(--edge), var(--anchor-right, 0px), 100% - var(--panel-width) - var(--edge));
           z-index: 2147483001;
-          width: 408px;
-          max-width: calc(100vw - 24px);
+          width: var(--panel-width);
+          max-height: calc(100% - var(--offset) - var(--edge));
           border-radius: 16px;
           background: var(--pb-surface-bg, #16161b);
           color: var(--pb-text-primary, #f4f4f5);
           border: 1px solid var(--pb-border-subtle, rgba(255, 255, 255, 0.12));
           box-shadow: 0 18px 42px rgba(0, 0, 0, 0.28);
-          overflow: hidden;
+          overflow: auto;
+          overscroll-behavior: contain;
+          overflow-wrap: anywhere;
           display: none;
           font-size: 12px;
+        }
+        .popover.below { top: var(--offset); bottom: auto; }
+        :host([data-compact="true"]) .popover {
+          inset-inline: 0;
+          margin-inline: auto;
         }
         .popover.open {
           display: block;
@@ -382,7 +410,6 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
         .ctx-sub {
           margin-top: 3px;
           font-size: 11.5px;
-          white-space: nowrap;
           color: var(--pb-text-muted, #94a3b8);
         }
         .swarm-btn {
@@ -409,6 +436,7 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
         .swarm-dot.idle { background: #64748b; }
 
         .swarm-drawer {
+          flex-wrap: wrap;
           display: none;
           padding: 8px 16px;
           background: rgba(0, 0, 0, 0.18);
@@ -424,7 +452,7 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
         /* Section 2: 3-Column KPI */
         .kpi-grid {
           display: grid;
-          grid-template-columns: repeat(3, 1fr);
+          grid-template-columns: repeat(3, minmax(0, 1fr));
           border-bottom: 1px solid var(--pb-border-subtle, rgba(255, 255, 255, 0.08));
         }
         .kpi-cell {
@@ -472,6 +500,7 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
         }
         .quota-head {
           display: flex;
+          flex-wrap: wrap;
           align-items: center;
           justify-content: space-between;
           gap: 8px;
@@ -490,6 +519,8 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
         }
         .prov-switch {
           display: inline-flex;
+          flex-wrap: wrap;
+          max-width: 100%;
           padding: 2px;
           border-radius: 999px;
           background: rgba(255, 255, 255, 0.06);
@@ -570,7 +601,7 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
       </style>
 
       <div id="hud-root">
-        <div class="popover" id="pb-popover">
+        <div class="popover" id="pb-popover" popover="manual">
           <!-- Section 1 -->
           <div class="sec-head">
             <div class="head-left">
@@ -685,7 +716,7 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
         </div>
 
         <!-- Unified 3-in-1 Inline Pill -->
-        <button type="button" class="trigger-pill" id="ao-trigger">
+        <button type="button" class="trigger-pill" id="ao-trigger" aria-controls="pb-popover">
           <span class="tab-nums"><strong id="ao-pill-tps">0.0</strong> <span class="muted">tok/s</span></span>
           <span class="muted sep">·</span>
           <span class="tab-nums"><span class="muted">缓存</span> <strong id="ao-pill-cache">0.0%</strong></span>
@@ -773,6 +804,9 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
       }
     };
     root.addEventListener('click', this.docClickHandler);
+    root.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener?.('resize', this.onResize);
+    window.addEventListener?.('scroll', this.positionPopover, true);
 
     this.host = host;
     this.shadow = shadow;
@@ -782,6 +816,7 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
     this.reducedMotion?.addEventListener('change', this.syncAnimationState);
     this.setBudgetMode(window.__antigravityOrbit?.getConfig()?.visualBudget ?? 'full-optics');
     this.attachHost(target);
+    this.onResize();
     this.unsubHud =
       window.__antigravityOrbit?.onHudUpdate((snap) => {
         this.snapshot = snap;
@@ -828,6 +863,11 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
   }
 
   dispose(): void {
+    this.popoverOpen = false;
+    this.syncPopover();
+    document.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener?.('resize', this.onResize);
+    window.removeEventListener?.('scroll', this.positionPopover, true);
     this.reclaimVram();
     this.reducedMotion?.removeEventListener('change', this.syncAnimationState);
     this.reducedMotion = null;
@@ -844,6 +884,44 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
     this.shadow = null;
   }
 
+  private readonly onKeyDown = (event: KeyboardEvent): void => {
+    if (!this.popoverOpen || event.key !== 'Escape') return;
+    this.popoverOpen = false;
+    this.syncPopover();
+    this.shadow?.getElementById('ao-trigger')?.focus({ preventScroll: true });
+  };
+
+  private readonly onResize = (): void => {
+    this.host?.setAttribute('data-compact', String(window.innerWidth <= COMPACT_VIEWPORT_PX));
+    this.syncAnimationState();
+    this.positionPopover();
+  };
+
+  private readonly positionPopover = (): void => {
+    if (!this.popoverOpen) return;
+    const panel = this.shadow?.getElementById('pb-popover');
+    const rect = this.shadow?.getElementById('ao-trigger')?.getBoundingClientRect();
+    if (!panel || !rect) return;
+    const below = rect.top < window.innerHeight - rect.bottom;
+    const gap = below ? rect.bottom : window.innerHeight - rect.top;
+    panel.classList.toggle('below', below);
+    panel.style.setProperty('--anchor-gap', `${Math.max(0, gap)}px`);
+    panel.style.setProperty('--anchor-right', `${window.innerWidth - rect.right}px`);
+  };
+
+  private syncPopover(): void {
+    const panel = this.shadow?.getElementById('pb-popover');
+    if (!panel) return;
+    if (typeof panel.showPopover === 'function' && panel.isConnected) {
+      const shown = panel.matches(':popover-open');
+      if (this.popoverOpen && !shown) panel.showPopover();
+      if (!this.popoverOpen && shown) panel.hidePopover();
+    }
+    panel.classList.toggle('open', this.popoverOpen);
+    this.shadow?.getElementById('ao-trigger')?.setAttribute('aria-expanded', String(this.popoverOpen));
+    this.positionPopover();
+  }
+
   private get contextRatio(): number {
     const { contextUsed, contextLimit } = this.snapshot;
     return contextLimit > 0 ? Math.max(0, Math.min(1, contextUsed / contextLimit)) : 0;
@@ -852,7 +930,7 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
   private readonly syncAnimationState = (): void => {
     const paused = this.hidden || this.blurred || this.eco || !!this.reducedMotion?.matches;
     this.shadow?.getElementById('hud-root')?.classList.toggle('eco-paused', paused);
-    if (this.hidden || this.host?.getAttribute('data-hud-style') !== 'vial') {
+    if (this.hidden || this.host?.getAttribute('data-compact') === 'true' || this.host?.getAttribute('data-hud-style') !== 'vial') {
       this.reclaimVram();
       return;
     }
@@ -900,8 +978,8 @@ class HybridTelemetryHudChannel implements VisualChannelContract {
     }
 
     // Popover visibility
-    this.shadow.getElementById('pb-popover')?.classList.toggle('open', this.popoverOpen);
-    this.shadow.getElementById('ao-trigger')?.setAttribute('aria-expanded', String(this.popoverOpen));
+    this.syncPopover();
+    this.shadow.getElementById('ao-trigger')?.setAttribute('aria-label', `上下文 ${pillCtx?.textContent}，查看用量与配额`);
     this.shadow.getElementById('ao-swarm-drawer')?.classList.toggle('open', this.swarmOpen);
 
     // Header
