@@ -343,6 +343,7 @@
     const outlineTitles = new Map();
     const seenPrompts = new WeakMap();
     const jumpRefreshTimers = new Set();
+    let pendingTurn = 0;
     let lastCascadeId = '';
     let hideOutlineTimer = 0;
     let foldFeedbackTimer = 0;
@@ -1194,6 +1195,9 @@
         const explicit = /^\d+$/.test(index) ? Number(index) + 1 : 0;
         // A native jump can select the new dot before the old slice unmounts.
         const retained = total > steps.length && previousTurn <= total ? previousTurn : 0;
+        // The opposite order is possible too. Wait for the destination dot
+        // before attributing a new, unnumbered slice to the selected turn.
+        if (!explicit && !retained && pendingTurn && active !== pendingTurn) return;
         const turnNum = explicit || retained || start + i;
         seenPrompts.set(el, { id, index, text, turnNum });
         const item = turns.get(turnNum) || { turnNum };
@@ -1221,6 +1225,7 @@
     function cancelJumpRefresh() {
       for (const timer of jumpRefreshTimers) clearTimeout(timer);
       jumpRefreshTimers.clear();
+      pendingTurn = 0;
     }
 
     function jumpToOutlineTarget({ turnNum, chapter }) {
@@ -1236,14 +1241,17 @@
         pulseSonarOnElement(item.el);
       } else if (target?.click) {
         const id = lastCascadeId;
+        pendingTurn = item.turnNum || 0;
         target.click();
         // The native scroll and prompt text can land in different renders.
         for (const delay of OUTLINE_JUMP_REFRESH_MS) {
           const timer = setTimeout(() => {
             jumpRefreshTimers.delete(timer);
-            if (isDead() || rail !== activeNavRail || rail.isConnected === false || id !== readCurrentCascadeId()) return;
-            if (outlineOpen) renderOutlineListOnly();
-            else collectOutlineModel(rail, true);
+            if (!isDead() && rail === activeNavRail && rail.isConnected !== false && id === readCurrentCascadeId()) {
+              if (outlineOpen) renderOutlineListOnly();
+              else collectOutlineModel(rail, true);
+            }
+            if (!jumpRefreshTimers.size) pendingTurn = 0;
           }, delay);
           jumpRefreshTimers.add(timer);
         }

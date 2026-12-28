@@ -183,6 +183,24 @@ it('learns previously mounted titles while closed and resolves recycled native d
   ui.controller.destroy();
 });
 
+it('waits for a pending native jump if new messages arrive before the selected dot', () => {
+  const ui = mount(24);
+  ui.show(23, ['earlier', 'last']);
+  ui.controller.openNavOutline();
+  ui.row(1).click();
+  ui.show(1, ['first']);
+  ui.dots[0].removeAttribute('aria-current');
+  ui.dots[23].setAttribute('aria-current', 'true');
+  ui.controller.sync({ c: true });
+  assert.equal(ui.title(24), 'last');
+  ui.dots[23].removeAttribute('aria-current');
+  ui.dots[0].setAttribute('aria-current', 'true');
+  ui.flush();
+  assert.equal(ui.title(1), 'first');
+  assert.equal(ui.title(24), 'last');
+  ui.controller.destroy();
+});
+
 it('uses rail order for non-numeric and repeated localized labels, without inventing unreachable turns', () => {
   const ui = mount(6);
   for (const dot of ui.dots) {
