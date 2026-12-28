@@ -132,6 +132,40 @@ it('keeps direct jumps on hosts with no native turn dots', () => {
   ui.controller.destroy();
 });
 
+it('never attributes old prompts to a new conversation while the host replaces its messages', () => {
+  for (const open of [false, true]) {
+    const ui = mount(9);
+    const [old] = ui.show(4, ['only in the first conversation'], true);
+    if (open) ui.controller.openNavOutline();
+    else ui.controller.sync({ c: true });
+    ui.view.setAttribute('data-cascade-id', 'second');
+    ui.controller.sync({ c: true });
+    ui.controller.openNavOutline();
+    assert.notEqual(ui.title(4), old.textContent);
+    ui.show(8, ['second conversation'], true);
+    ui.controller.openNavOutline();
+    assert.notEqual(ui.title(4), old.textContent);
+    assert.equal(ui.title(8), 'second conversation');
+    ui.controller.destroy();
+  }
+});
+
+it('keeps mounted titles on their original turns if the active dot changes before the viewport', () => {
+  const ui = mount(24);
+  ui.show(23, ['earlier', 'last']);
+  ui.controller.openNavOutline();
+  ui.row(1).click();
+  ui.dots[23].removeAttribute('aria-current');
+  ui.dots[0].setAttribute('aria-current', 'true');
+  ui.controller.sync({ c: true });
+  ui.show(1, ['first']);
+  ui.flush();
+  assert.equal(ui.title(1), 'first');
+  assert.notEqual(ui.title(2), 'last');
+  assert.equal(ui.title(24), 'last');
+  ui.controller.destroy();
+});
+
 it('learns previously mounted titles while closed and resolves recycled native dots when clicked', () => {
   const ui = mount(8);
   ui.show(2, ['visited while closed'], true);

@@ -1147,16 +1147,18 @@
       const id = readCurrentCascadeId(conv);
       if (cacheOnly && !id) return;
       let changed = false;
-      const steps = getMountedUserTurns(conv).map(el => {
+      const steps = [];
+      for (const el of getMountedUserTurns(conv)) {
         const index = ga(el, 'data-turn-index') ?? ga(cl(el, '[data-turn-index]'), 'data-turn-index');
         const text = extractPromptSnippet(el);
         const prev = seenPrompts.get(el);
-        if (!prev || prev.id !== id || prev.index !== index || prev.text !== text) {
-          seenPrompts.set(el, { id, index, text });
-          changed = true;
-        }
-        return { el, index, text };
-      });
+        // The view ID can change one render before React replaces its messages.
+        // Never transfer an unchanged prompt to another conversation.
+        if (prev?.id && prev.id !== id && prev.text === text) continue;
+        const same = prev && prev.id === id && prev.index === index && prev.text === text;
+        if (!same) changed = true;
+        steps.push({ el, index, text, previousTurn: same ? prev.turnNum : 0 });
+      }
       // Streaming updates usually leave all prompts untouched. Avoid a rail scan
       // and layout reads on those updates while the popover is closed.
       if (cacheOnly && !changed) return;
@@ -1188,9 +1190,12 @@
       // Align the contiguous mounted slice with the active rail dot instead.
       const tail = total - steps.length + 1;
       const start = active ? Math.max(1, Math.min(tail, active - actIdx)) : tail;
-      steps.forEach(({ el, index, text }, i) => {
+      steps.forEach(({ el, index, text, previousTurn }, i) => {
         const explicit = /^\d+$/.test(index) ? Number(index) + 1 : 0;
-        const turnNum = explicit || start + i;
+        // A native jump can select the new dot before the old slice unmounts.
+        const retained = total > steps.length && previousTurn <= total ? previousTurn : 0;
+        const turnNum = explicit || retained || start + i;
+        seenPrompts.set(el, { id, index, text, turnNum });
         const item = turns.get(turnNum) || { turnNum };
         if (text) titles.set(turnNum, text);
         // A position estimated from the viewport is suitable for an initial
