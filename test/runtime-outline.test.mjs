@@ -193,9 +193,13 @@ it('waits for a pending native jump if new messages arrive before the selected d
   ui.dots[23].setAttribute('aria-current', 'true');
   ui.controller.sync({ c: true });
   assert.equal(ui.title(24), 'last');
+  // A slow host can still report the previous dot after all scheduled refreshes.
+  ui.flush();
+  ui.controller.sync({ c: true });
+  assert.equal(ui.title(24), 'last');
   ui.dots[23].removeAttribute('aria-current');
   ui.dots[0].setAttribute('aria-current', 'true');
-  ui.flush();
+  ui.controller.sync({ c: true });
   assert.equal(ui.title(1), 'first');
   assert.equal(ui.title(24), 'last');
   ui.controller.destroy();

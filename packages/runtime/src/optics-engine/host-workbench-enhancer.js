@@ -343,7 +343,7 @@
     const outlineTitles = new Map();
     const seenPrompts = new WeakMap();
     const jumpRefreshTimers = new Set();
-    let pendingTurn = 0;
+    let jumpSourceTurn = 0;
     let lastCascadeId = '';
     let hideOutlineTimer = 0;
     let foldFeedbackTimer = 0;
@@ -1178,6 +1178,10 @@
         if (isTurnDotActive(dot)) active = turnNum;
         turns.set(turnNum, { turnNum, dot });
       });
+      // Scheduled refreshes are probes, not proof that a slow host has finished
+      // navigating. Wait for the rail to actually leave the previous selection.
+      const selectedTurn = active;
+      if (!dots.length || (selectedTurn && selectedTurn !== jumpSourceTurn)) jumpSourceTurn = 0;
 
       const viewport = findScrollViewport(conv);
       const vr = viewport?.getBoundingClientRect?.();
@@ -1197,7 +1201,7 @@
         const retained = total > steps.length && previousTurn <= total ? previousTurn : 0;
         // The opposite order is possible too. Wait for the destination dot
         // before attributing a new, unnumbered slice to the selected turn.
-        if (!explicit && !retained && pendingTurn && active !== pendingTurn) return;
+        if (!explicit && !retained && jumpSourceTurn) return;
         const turnNum = explicit || retained || start + i;
         seenPrompts.set(el, { id, index, text, turnNum });
         const item = turns.get(turnNum) || { turnNum };
@@ -1219,13 +1223,13 @@
         item.text = titles.get(item.turnNum) || ui.jumpToTurn(item.turnNum);
         item.active = item.turnNum === active;
       }
-      return { totalTurns: Math.max(total, items.length), chapters, items };
+      return { totalTurns: Math.max(total, items.length), selectedTurn, chapters, items };
     }
 
     function cancelJumpRefresh() {
       for (const timer of jumpRefreshTimers) clearTimeout(timer);
       jumpRefreshTimers.clear();
-      pendingTurn = 0;
+      jumpSourceTurn = 0;
     }
 
     function jumpToOutlineTarget({ turnNum, chapter }) {
@@ -1241,7 +1245,7 @@
         pulseSonarOnElement(item.el);
       } else if (target?.click) {
         const id = lastCascadeId;
-        pendingTurn = item.turnNum || 0;
+        if (item.dot && item.turnNum !== model.selectedTurn) jumpSourceTurn = model.selectedTurn;
         target.click();
         // The native scroll and prompt text can land in different renders.
         for (const delay of OUTLINE_JUMP_REFRESH_MS) {
@@ -1251,7 +1255,6 @@
               if (outlineOpen) renderOutlineListOnly();
               else collectOutlineModel(rail, true);
             }
-            if (!jumpRefreshTimers.size) pendingTurn = 0;
           }, delay);
           jumpRefreshTimers.add(timer);
         }
