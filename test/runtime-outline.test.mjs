@@ -222,8 +222,10 @@ it('uses the native index for a partial rail and delegates ambiguous virtual jum
   const ui = mount(12);
   ui.show(12, ['at end']);
   const last = ui.dots[11];
-  last.removeAttribute('aria-label');
   ui.dots.splice(1, 10);
+  // Neither dot advertises a total. Only the native zero-based indices survive.
+  ui.rail.removeAttribute('data-turn-count');
+  for (const dot of ui.dots) dot.removeAttribute('aria-label');
   let clicks = 0;
   last.addEventListener('click', () => { clicks++; });
   ui.controller.openNavOutline();

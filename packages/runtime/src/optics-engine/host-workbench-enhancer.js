@@ -1107,9 +1107,12 @@
       const aria = String(ga(dot, 'aria-label') || '');
       const tail = aria.match(/(?:of|\/)\s*(\d+)/i);
       const lead = aria.match(/(\d+)/);
+      // In a collapsed chapter the largest native index is a lower bound
+      // on the conversation length, even when the rail omits its total.
+      const indexedTurn = /^\d+$/.test(index) ? Number(index) + 1 : 0;
       return {
-        turn: /^\d+$/.test(index) ? Number(index) + 1 : Number(lead?.[1]) || 0,
-        total: tail ? parseInt(tail[1], 10) || 0 : 0,
+        turn: indexedTurn || Number(lead?.[1]) || 0,
+        total: Math.max(indexedTurn, Number(tail?.[1]) || 0),
       };
     }
 
