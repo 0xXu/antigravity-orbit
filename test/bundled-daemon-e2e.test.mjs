@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -66,6 +67,36 @@ async function waitForFile(filePath, timeoutMs = 5000) {
 }
 
 describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
+  it('does not install process error handlers when imported as a library', async () => {
+    const handlers = process.listeners('unhandledRejection');
+    await import(pathToFileURL(DAEMON_BUNDLE).href);
+    assert.deepEqual(process.listeners('unhandledRejection'), handlers);
+  });
+
+  it('still fails fast when startup cannot publish the IPC session', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-bad-boot-'));
+    try {
+      // Force the atomic session-file rename to reject inside await daemon.start().
+      fs.mkdirSync(path.join(dir, 'ipc-session.json'));
+      const result = spawnSync(process.execPath, [DAEMON_BUNDLE], {
+        cwd: os.tmpdir(),
+        env: {
+          ...process.env,
+          ANTIGRAVITY_ORBIT_STATE_DIR: dir,
+          ANTIGRAVITY_ORBIT_DISABLE_CDP: '1',
+          ANTIGRAVITY_ORBIT_NO_LAUNCH: '1',
+        },
+        encoding: 'utf8',
+        timeout: 10_000,
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /ipc-session\.json/);
+    } finally {
+      await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
   it('keeps the workspace, installers and bundled channels on the same version', () => {
     const readJson = (file) => JSON.parse(fs.readFileSync(path.resolve(ROOT_DIR, file), 'utf8'));
     const { version, workspaces } = readJson('package.json');
@@ -97,7 +128,7 @@ describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
     }
   });
 
-  it('boots the standalone daemon outside the workspace, serves IPC, persists config/usage, and exits cleanly', async () => {
+  it('serves IPC through detached CDP rejections, persists config/usage, and exits cleanly', async () => {
     assert.ok(fs.existsSync(DAEMON_BUNDLE), `Expected bundled daemon at ${DAEMON_BUNDLE}`);
     assert.ok(fs.existsSync(path.join(CHANNELS_DIR, 'manifest.json')), 'Expected bundled channels manifest');
 
@@ -106,7 +137,19 @@ describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
     fs.copyFileSync(DAEMON_BUNDLE, standalone);
     const entry = process.platform === 'win32' ? standalone : path.join(tmpStateDir, 'linked.mjs');
     if (entry !== standalone) fs.symlinkSync(standalone, entry);
-    const child = spawn(process.execPath, [entry], {
+    // Trigger real detached rejections after boot, without a debug IPC method
+    // or access to a running Antigravity instance.
+    const preload = path.join(tmpStateDir, 'reject.mjs');
+    fs.writeFileSync(preload, `
+      import { pathToFileURL } from 'node:url';
+      process.once('message', async () => {
+        const { CdpClient } = await import(pathToFileURL(process.argv[1]));
+        void new CdpClient('ws://localhost').send('Runtime.evaluate');
+        void Promise.reject(new Error('private-rejection-payload'));
+        setImmediate(() => process.send('continued'));
+      });
+    `);
+    const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, entry], {
       // Windows helpers such as tasklist may outlive Core and lock their inherited cwd.
       cwd: os.tmpdir(),
       env: {
@@ -116,7 +159,7 @@ describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
         ANTIGRAVITY_ORBIT_DISABLE_CDP: '1',
         ANTIGRAVITY_ORBIT_NO_LAUNCH: '1',
       },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     // 'exit' can fire before the child's stdio handles are closed.
     const closed = new Promise((resolve) => child.once('close', (code, signal) => resolve({ code, signal })));
@@ -145,6 +188,13 @@ describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
         fs.readFileSync(path.join(ROOT_DIR, 'packages/desktop/src-tauri/tauri.conf.json'), 'utf8'),
       ).version;
       assert.equal(statusRes.result.version, desktopVersion);
+
+      const continued = once(child, 'message', { signal: AbortSignal.timeout(10_000) });
+      child.send('reject');
+      const result = await Promise.race([continued, closed]);
+      assert.equal(result[0], 'continued', `Core exited during a detached rejection: ${stderr}`);
+      const after = await sendIpc(session.endpoint, session.authToken, 'daemon.status');
+      assert.equal(after.result.pid, child.pid);
 
       const openRes = await sendIpc(session.endpoint, session.authToken, 'console.open');
       assert.deepEqual(openRes.result, { ok: true, page: 'overview' });
@@ -195,6 +245,8 @@ describe('e2e: bundled desktop Core daemon lifecycle and IPC roundtrip', () => {
       // 5. Graceful shutdown on SIGTERM (Windows TerminateProcess reports code=null, signal='SIGTERM')
       child.kill('SIGTERM');
       const exit = await closed;
+      assert.match(stderr, /2 unhandled promise rejection/i);
+      assert.doesNotMatch(stderr, /private-rejection-payload/);
       if (process.platform === 'win32') {
         assert.ok(
           exit.code === 0 || exit.signal === 'SIGTERM',
